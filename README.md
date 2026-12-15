@@ -47,3 +47,5 @@ Gradle-Dependencies hatte. Quellcode ist derselbe.
 ## Lizenz / Credits
 Eigener Code: MIT. snes9x-Core: siehe snes9x-Lizenz (nicht-kommerziell).
 Keine ROMs enthalten — eigene ROM mitbringen.
+
+CI builds the APK via GitHub Actions and publishes it as a release.
