@@ -165,9 +165,10 @@ class MainActivity : Activity() {
         "1. ROM laden (deine eigene .sfc/.smc).\n" +
         "2. REC: mit Gamepad-Buttons spielen, Inputs werden pro Frame aufgenommen. " +
         "PLAYBACK: Movie-Inputs werden abgespielt.\n" +
-        "3. Piano Roll: Zelle antippen/ziehen = Input setzen/löschen. " +
-        "Frame-Nummern oben antippen = zu Frame springen (Seek). " +
-        "Header ziehen = scrollen.\n" +
+        "3. Piano Roll (vertikal): Spalten = Buttons, Zeilen = Frames nach unten. " +
+        "Zelle antippen/ziehen = Input setzen/löschen. " +
+        "Frame-Nummer links antippen = zu Frame springen (Seek). " +
+        "Header/Nummern ziehen = scrollen.\n" +
         "4. Frame › = 1 Frame vor. ‹‹60 = 60 Frames zurück (Rewind). " +
         "Save/Load = Savestate-Slots 1–4 (inkl. Frame+Movie-Stand).\n" +
         "5. Movie ↓/↑ = JSON speichern/laden, .smv ↓ = Snes9x-Export " +
