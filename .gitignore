@@ -1,0 +1,9 @@
+*.apk
+.gradle/
+build/
+app/build/
+local.properties
+*.sfc
+*.smc
+app/src/main/jniLibs/
+*.idsig
