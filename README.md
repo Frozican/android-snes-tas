@@ -1,52 +1,56 @@
 # Android SNES TAS 🍄
 
-Chimera-artiges TAS-Tool fürs Handy: SNES-ROM laden, framegenau spielen,
-Inputs in einer Piano Roll editieren, Movie speichern.
+A Chimera-like TAS tool for your phone: load an SNES ROM, play frame by
+frame, edit inputs in a piano roll, and save your movie.
 
-## Features (v0.3)
-- ROM laden per Dateiauswahl (eigene `.sfc`/`.smc`, wird intern kopiert)
-- Play/Pause, Frame Advance, Rewind (−60 Frames), Reset/Seek
-- Geschwindigkeit 0,25× / 0,5× / 1× / 2× / 4×
-- REC-Modus (On-Screen-Gamepad, Inputs werden pro Frame aufgenommen)
-  und PLAYBACK-Modus (Movie abspielen)
-- **Piano Roll**: Spalten = Frames, Zeilen = 12 Buttons
-  (B Y Select Start ↑ ↓ ← → A X L R). Zelle antippen/ziehen = setzen/löschen,
-  Frame-Nummern oben antippen = Seek, Header ziehen = scrollen, Zoom +/−,
-  Playhead folgt dem aktuellen Frame
-- Savestates: 4 Slots (State + Frame + Movie), plus automatische
-  Snapshots alle 120 Frames für Seek/Rewind
-- Input-Display + RAM-Watch (SMW: Mario X/Y, X/Y-Speed, Gamemode)
-- Movie speichern/laden als JSON, Export als Snes9x `.smv` (v1.43,
-  reset-anchored; Sync in Snes9x-rr **nicht garantiert**, da libretro-snes9x
-  Timing abweichen kann)
-- ☰-Menü (Drawer): ROM/Movie/Savestates/Einstellungen
-- Ton (AudioTrack, im Menü an/aus), App-Icon
-- Autosave des Movies, ROM+Movie werden beim Start wiederhergestellt
+## Features (v0.4)
+- Load a ROM via file picker (your own `.sfc`/`.smc`, copied internally)
+- Play/pause, frame advance, rewind (−60 frames), reset/seek
+- Speed 0.25× / 0.5× / 1× / 2× / 4×
+- REC mode (on-screen gamepad, inputs recorded per frame)
+  and PLAYBACK mode (plays the movie back; Play never overwrites inputs)
+- **Piano roll** (vertical, portrait): columns = 12 buttons
+  (B Y Select Start ↑ ↓ ← → A X L R), rows = frames going down.
+  Tap/drag a cell to set/clear an input, tap a frame number to seek,
+  drag the header/numbers to scroll, zoom +/−, playhead follows playback
+- Savestates: 4 slots (state + frame + movie), plus automatic
+  snapshots every 120 frames for seek/rewind
+- Input display + RAM watch (SMW: Mario X/Y, X/Y speed, game mode)
+- Save/load movies as JSON
+- **Import and export Snes9x `.smv`** movies (v1.43/v1.51 layout,
+  controller 1; sync in Snes9x-rr is **not guaranteed** because
+  libretro-snes9x timing can differ)
+- **Video export**: render the movie to MP4 (H.264 + AAC, 768×672,
+  60 fps, nearest-neighbor upscale, with sound), in the background
+  with progress bar and cancel button
+- ☰ hamburger menu (drawer): ROM/movie/savestates/settings
+- Sound (AudioTrack, toggle in menu), app icon
+- **Language switch German/English** in the menu settings (persistent,
+  default German)
+- Movie autosave; ROM + movie are restored on startup
 
-## Einschränkungen
-- Nur 1 Controller, NTSC-Annahme (60 fps)
-- Core: snes9x (libretro, arm64-v8a + x86_64), Frontend eigener JNI-Code
-- Kein Lua, kein TAS-Search — du TASst selbst 😉
+## Limitations
+- 1 controller only, NTSC assumption (60 fps)
+- Core: snes9x (libretro, arm64-v8a + x86_64), custom JNI frontend
+- No Lua, no TAS search — you TAS yourself 😉
 
-## Bauen
-Erst `./fetch-core.sh` (snes9x-Core laden), dann Android Studio: Projekt öffnen, Run. Oder Gradle:
-`./gradlew assembleDebug` (Wrapper einmalig mit `gradle wrapper` erzeugen,
-falls nicht vorhanden).
+## Building
+First run `./fetch-core.sh` (downloads the snes9x core), then open the
+project in Android Studio and run it. Or use Gradle:
+`gradle assembleDebug` (generate the wrapper once with `gradle wrapper`
+if it is missing).
 
-Die hier ausgelieferte APK wurde ohne Gradle gebaut (kotlinc + aapt2 + d8 +
-NDK-clang + apksigner), weil die Build-Umgebung kein Java-Netzwerk für
-Gradle-Dependencies hatte. Quellcode ist derselbe.
+CI builds the APK via GitHub Actions on every push to `main` and
+publishes it as a release automatically.
 
-## Movie-Format (JSON)
+## Movie format (JSON)
 ```json
 {"format":"android-snes-tas","version":1,"rom":"game.sfc",
  "buttons":["B","Y","Select","Start","Up","Down","Left","Right","A","X","L","R"],
  "inputs":[0,0,128]}
 ```
-`inputs[i]` = Bitmaske für Frame i, Bit j = `buttons[j]`.
+`inputs[i]` is the bitmask for frame `i`; bit `j` is `buttons[j]`.
 
-## Lizenz / Credits
-Eigener Code: MIT. snes9x-Core: siehe snes9x-Lizenz (nicht-kommerziell).
-Keine ROMs enthalten — eigene ROM mitbringen.
-
-CI builds the APK via GitHub Actions and publishes it as a release.
+## License / Credits
+Own code: MIT. snes9x core: see the snes9x license (non-commercial).
+No ROMs included — bring your own.

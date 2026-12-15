@@ -23,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.ProgressBar
 import android.widget.Toast
 import java.io.File
 
@@ -33,7 +34,7 @@ class GameView(ctx: android.content.Context) : View(ctx) {
         c.drawColor(Color.BLACK)
         val b = bitmap ?: run {
             paint.color = Color.WHITE; paint.textSize = 44f
-            c.drawText("☰ Menü → ROM laden", 40f, height / 2f, paint); return
+            c.drawText(L.t("☰ Menü → ROM laden", "☰ Menu → Load ROM"), 40f, height / 2f, paint); return
         }
         val scale = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
         val w = (b.width * scale).toInt(); val h = (b.height * scale).toInt()
@@ -90,6 +91,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        L.lang = prefs.getString("lang", "de") ?: "de"
         soundOn = prefs.getBoolean("sound", true)
         ramWatch = prefs.getBoolean("ram", true)
         val root = LinearLayout(this).apply {
@@ -112,12 +114,12 @@ class MainActivity : Activity() {
         root.addView(game, LinearLayout.LayoutParams(-1, 0, 1.15f))
         info = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 14f; setPadding(16, 6, 16, 6)
-            text = "SNES TAS — ☰ Menü → ROM laden"
+            text = L.t("SNES TAS — ☰ Menü → ROM laden", "SNES TAS — ☰ Menu → Load ROM")
         }
         root.addView(info)
         root.addView(row(
             btn("▶ Play") { togglePlay() }.also { playBtn = it },
-            btn("Frame ›") { pause(); stepFrame(); discardAudio(); refresh() },
+            btn(L.t("Frame ›", "Frame ›")) { pause(); stepFrame(); discardAudio(); refresh() },
             btn("‹‹ 60") { pause(); seekTo(maxOf(0, frame - 60)) },
             btn("▶ PLAYBACK") { recordMode = !recordMode; updateLabels() }.also { modeBtn = it },
             btn("1×") { speedIdx = (speedIdx + 1) % speeds.size; updateLabels() }.also { speedBtn = it },
@@ -132,7 +134,9 @@ class MainActivity : Activity() {
             movie = this@MainActivity.movie
             onEdit = { f ->
                 snapshots.keys.removeAll { it > f }
-                if (f < frame) info.text = "Frame $f editiert — Header antippen zum Seeken, dann Play"
+                if (f < frame) info.text = L.t(
+                    "Frame $f editiert — Frame-Nummer antippen zum Seeken, dann Play",
+                    "Frame $f edited — tap frame number to seek, then Play")
                 autosave()
             }
             onSeek = { f -> pause(); seekTo(f) }
@@ -156,6 +160,8 @@ class MainActivity : Activity() {
         val movieFile = File(filesDir, "autosave.json")
         if (movieFile.exists()) runCatching { movie.loadJson(movieFile.readText()) }
         if (romFile.exists()) loadRom(romFile, movie.romName.ifEmpty { "rom.sfc" })
+        val savedFrame = prefs.getInt("frame", 0)
+        if (romLoaded && savedFrame > 0) { seekTo(savedFrame); prefs.edit().remove("frame").apply() }
         updateLabels(); refresh()
     }
 
@@ -206,8 +212,8 @@ class MainActivity : Activity() {
         lateinit var soundItem: Button
         lateinit var ramItem: Button
         lateinit var speedItem: Button
-        fun soundLabel() = "🔊 Ton: ${if (soundOn) "AN" else "AUS"}"
-        fun ramLabel() = "RAM-Watch: ${if (ramWatch) "AN" else "AUS"}"
+        fun soundLabel() = L.t("🔊 Ton: ${if (soundOn) "AN" else "AUS"}", "🔊 Sound: ${if (soundOn) "ON" else "OFF"}")
+        fun ramLabel() = L.t("RAM-Watch: ${if (ramWatch) "AN" else "AUS"}", "RAM watch: ${if (ramWatch) "ON" else "OFF"}")
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(26, 26, 38))
         }
@@ -215,54 +221,69 @@ class MainActivity : Activity() {
             text = "🍄 SNES TAS"; setTextColor(Color.WHITE); textSize = 20f
             setPadding(36, 36, 16, 4)
         })
-        panel.addView(menuHeader("DATEI"))
-        panel.addView(menuItem("📂 ROM laden") { pickFile(REQ_ROM) })
-        panel.addView(menuItem("💾 Movie speichern (JSON)") {
+        panel.addView(menuHeader(L.t("DATEI", "FILE")))
+        panel.addView(menuItem(L.t("📂 ROM laden", "📂 Load ROM")) { pickFile(REQ_ROM) })
+        panel.addView(menuItem(L.t("💾 Movie speichern (JSON)", "💾 Save movie (JSON)")) {
             createFile(REQ_MOVIE_SAVE, "movie.json", "application/json") })
-        panel.addView(menuItem("📥 Movie laden (JSON)") { pickFile(REQ_MOVIE_LOAD) })
-        panel.addView(menuItem("⬇ .smv exportieren") {
+        panel.addView(menuItem(L.t("📥 Movie laden (JSON)", "📥 Load movie (JSON)")) { pickFile(REQ_MOVIE_LOAD) })
+        panel.addView(menuItem(L.t("⬇ .smv exportieren", "⬇ Export .smv")) {
             createFile(REQ_SMV, "movie.smv", "application/octet-stream") })
+        panel.addView(menuItem(L.t("⬆ .smv laden", "⬆ Load .smv")) { pickFile(REQ_SMV_LOAD) })
+        panel.addView(menuItem(L.t("🎬 Video exportieren (MP4)", "🎬 Export video (MP4)")) {
+            if (!romLoaded) toast(L.t("Erst ROM laden", "Load a ROM first"))
+            else if (movie.inputs.isEmpty())
+                toast(L.t("Movie ist leer", "Movie is empty"))
+            else createFile(REQ_VIDEO, "tas-video.mp4", "video/mp4") })
         panel.addView(menuHeader("SAVESTATES"))
-        panel.addView(menuItem("Slot wählen (1–4)") {
+        panel.addView(menuItem(L.t("Slot wählen (1–4)", "Select slot (1–4)")) {
             slot = slot % 4 + 1; updateLabels(); toast("Slot $slot") }
             .also { slotBtn = it })
-        panel.addView(menuItem("💾 Savestate speichern") { saveSlot() })
-        panel.addView(menuItem("📥 Savestate laden") { loadSlot() })
-        panel.addView(menuItem("↺ Reset (Frame 0)") { pause(); seekTo(0) })
-        panel.addView(menuHeader("EINSTELLUNGEN"))
-        panel.addView(menuItem("Geschwindigkeit: 1×") {
+        panel.addView(menuItem(L.t("💾 Savestate speichern", "💾 Save savestate")) { saveSlot() })
+        panel.addView(menuItem(L.t("📥 Savestate laden", "📥 Load savestate")) { loadSlot() })
+        panel.addView(menuItem(L.t("↺ Reset (Frame 0)", "↺ Reset (frame 0)")) { pause(); seekTo(0) })
+        panel.addView(menuHeader(L.t("EINSTELLUNGEN", "SETTINGS")))
+        panel.addView(menuItem(L.t("Geschwindigkeit: 1×", "Speed: 1×")) {
             speedIdx = (speedIdx + 1) % speeds.size; updateLabels()
-            speedItem.text = "Geschwindigkeit: ${speeds[speedIdx]}×" }
+            speedItem.text = L.t("Geschwindigkeit: ${speeds[speedIdx]}×", "Speed: ${speeds[speedIdx]}×") }
             .also { speedItem = it })
         panel.addView(menuItem(soundLabel()) {
             soundOn = !soundOn
             prefs.edit().putBoolean("sound", soundOn).apply()
             soundItem.text = soundLabel()
             if (!soundOn) flushAudio()
-            toast(if (soundOn) "Ton an" else "Ton aus") }
+            toast(L.t(if (soundOn) "Ton an" else "Ton aus", if (soundOn) "Sound on" else "Sound off")) }
             .also { soundItem = it })
         panel.addView(menuItem(ramLabel()) {
             ramWatch = !ramWatch
             prefs.edit().putBoolean("ram", ramWatch).apply()
             ramItem.text = ramLabel(); refresh() }
             .also { ramItem = it })
-        panel.addView(menuItem("Piano Roll Zoom +") { piano.zoom(1.3f) })
-        panel.addView(menuItem("Piano Roll Zoom −") { piano.zoom(1 / 1.3f) })
+        panel.addView(menuItem(L.t("🌐 Sprache: Deutsch", "🌐 Language: English")) {
+            L.lang = if (L.isEn) "de" else "en"
+            prefs.edit().putString("lang", L.lang).putInt("frame", frame).apply()
+            autosave(); recreate() })
+        panel.addView(menuItem(L.t("Piano Roll Zoom +", "Piano roll zoom +")) { piano.zoom(1.3f) })
+        panel.addView(menuItem(L.t("Piano Roll Zoom −", "Piano roll zoom −")) { piano.zoom(1 / 1.3f) })
         panel.addView(menuHeader("INFO"))
-        panel.addView(menuItem("❓ Hilfe") { help() })
-        panel.addView(menuItem("ℹ Über") { about() })
+        panel.addView(menuItem(L.t("❓ Hilfe", "❓ Help")) { help() })
+        panel.addView(menuItem(L.t("ℹ Über", "ℹ About")) { about() })
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(ScrollView(this@MainActivity).apply { addView(panel) },
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.3.0").setMessage(
-        "Chimera-artiges TAS-Tool fürs Handy.\n" +
-        "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
-        "Movie JSON + .smv-Export.\nCore: snes9x (libretro).\n" +
-        "ROMs lädst du selbst (eigene .sfc/.smc).\n" +
-        "github.com/Frozican/android-snes-tas"
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.4.0").setMessage(
+        L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
+            "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
+            "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
+            "ROMs lädst du selbst (eigene .sfc/.smc).\n" +
+            "github.com/Frozican/android-snes-tas",
+            "Chimera-like TAS tool for your phone.\n" +
+            "Piano roll, frame advance, savestates, RAM watch, sound, " +
+            "movie JSON, .smv import/export, video export (MP4).\nCore: snes9x (libretro).\n" +
+            "Bring your own ROM (.sfc/.smc).\n" +
+            "github.com/Frozican/android-snes-tas")
     ).setPositiveButton("OK", null).show()
 
     // ---- audio (AudioTrack, stereo int16 from core) ----
@@ -304,11 +325,12 @@ class MainActivity : Activity() {
     private fun updateLabels() {
         modeBtn.text = if (recordMode) "● REC" else "▶ PLAYBACK"
         speedBtn.text = "${speeds[speedIdx]}×"
-        slotBtn.text = "Slot wählen: aktuell $slot"
+        slotBtn.text = L.t("Slot wählen: aktuell $slot", "Select slot: current $slot")
         playBtn.text = if (playing) "⏸ Pause" else "▶ Play"
     }
-    private fun help() = AlertDialog.Builder(this).setTitle("SNES TAS Hilfe").setMessage(
-        "1. ROM laden (deine eigene .sfc/.smc).\n" +
+    private fun help() = AlertDialog.Builder(this)
+        .setTitle(L.t("SNES TAS Hilfe", "SNES TAS Help")).setMessage(
+        L.t("1. ROM laden (deine eigene .sfc/.smc).\n" +
         "2. REC: mit Gamepad-Buttons spielen, Inputs werden pro Frame aufgenommen. " +
         "PLAYBACK: Movie-Inputs werden abgespielt.\n" +
         "3. Piano Roll (vertikal): Spalten = Buttons, Zeilen = Frames nach unten. " +
@@ -317,11 +339,27 @@ class MainActivity : Activity() {
         "Header/Nummern ziehen = scrollen.\n" +
         "4. Frame › = 1 Frame vor. ‹‹60 = 60 Frames zurück (Rewind). " +
         "Save/Load = Savestate-Slots 1–4 (inkl. Frame+Movie-Stand).\n" +
-        "5. Movie ↓/↑ = JSON speichern/laden, .smv ↓ = Snes9x-Export " +
-        "(Sync in Snes9x-rr nicht garantiert).\n" +
+        "5. Movie JSON speichern/laden, .smv laden/exportieren (Snes9x; " +
+        "Sync in Snes9x-rr nicht garantiert).\n" +
+        "6. 🎬 Video exportieren: rendert den Movie als MP4 (768×672, 60 fps, mit Ton).\n" +
         "RAM-Anzeige: SMW Mario X/Y/Speed + Gamemode.\n" +
-        "☰-Menü oben links: ROM/Movie/Savestates/Einstellungen (Ton, Speed, RAM).\n" +
-        "Core: snes9x (libretro)."
+        "☰-Menü oben links: ROM/Movie/Savestates/Einstellungen (Ton, Speed, RAM, Sprache DE/EN).\n" +
+        "Core: snes9x (libretro).",
+        "1. Load a ROM (your own .sfc/.smc).\n" +
+        "2. REC: play with the gamepad buttons, inputs are recorded per frame. " +
+        "PLAYBACK: movie inputs are played back.\n" +
+        "3. Piano roll (vertical): columns = buttons, rows = frames going down. " +
+        "Tap/drag a cell = set/clear input. " +
+        "Tap a frame number on the left = seek to that frame. " +
+        "Drag header/numbers = scroll.\n" +
+        "4. Frame › = advance 1 frame. ‹‹60 = rewind 60 frames. " +
+        "Save/load = savestate slots 1–4 (including frame + movie).\n" +
+        "5. Save/load movie JSON, load/export .smv (Snes9x; " +
+        "sync in Snes9x-rr is not guaranteed).\n" +
+        "6. 🎬 Export video: renders the movie as MP4 (768×672, 60 fps, with sound).\n" +
+        "RAM display: SMW Mario X/Y/speed + game mode.\n" +
+        "☰ menu top left: ROM/movie/savestates/settings (sound, speed, RAM, language DE/EN).\n" +
+        "Core: snes9x (libretro).")
     ).setPositiveButton("OK", null).show()
 
     // ---- emulation core glue ----
@@ -331,7 +369,7 @@ class MainActivity : Activity() {
     }
     private fun loadRom(file: File, name: String) {
         pause()
-        if (!File(corePath()).exists()) { toast("Core fehlt: ${corePath()}"); return }
+        if (!File(corePath()).exists()) { toast(L.t("Core fehlt: ${corePath()}", "Core missing: ${corePath()}")); return }
         if (Native.init(corePath(), file.absolutePath, filesDir.absolutePath)) {
             romLoaded = true; movie.romName = name; frame = 0
             snapshots.clear(); snapshotAt(0)
@@ -339,8 +377,8 @@ class MainActivity : Activity() {
             // re-init state to true frame 0 for clean TAS start
             snapshots[0]?.let { Native.unserialize(it) }
             audioTrack?.release(); audioTrack = null; audioRate = 0; discardAudio()
-            toast("ROM geladen: $name"); refresh()
-        } else toast("ROM laden fehlgeschlagen: ${Native.lastError()}")
+            toast(L.t("ROM geladen: $name", "ROM loaded: $name")); refresh()
+        } else toast(L.t("ROM laden fehlgeschlagen: ${Native.lastError()}", "Failed to load ROM: ${Native.lastError()}"))
     }
     private fun snapshotAt(f: Int) {
         Native.serialize()?.let { snapshots[f] = it }
@@ -369,13 +407,13 @@ class MainActivity : Activity() {
         refresh()
     }
     private fun togglePlay() {
-        if (!romLoaded) { toast("Erst ROM laden"); return }
+        if (!romLoaded) { toast(L.t("Erst ROM laden", "Load a ROM first")); return }
         if (!playing && recordMode && frame < movie.inputs.size) {
             // Protect existing inputs: Play over already-recorded frames is
             // playback, not rerecording. REC can be re-enabled explicitly
             // during playback if overwriting is really intended.
             recordMode = false
-            toast("PLAYBACK: Inputs bleiben erhalten")
+            toast(L.t("PLAYBACK: Inputs bleiben erhalten", "PLAYBACK: inputs are kept"))
         }
         playing = !playing; lastTick = 0; accumulator = 0.0
         if (playing) handler.post(tick) else autosave()
@@ -414,22 +452,22 @@ class MainActivity : Activity() {
     // ---- savestate slots ----
     private fun saveSlot() {
         if (!romLoaded) return
-        val state = Native.serialize() ?: run { toast("Serialize fehlgeschlagen"); return }
+        val state = Native.serialize() ?: run { toast(L.t("Serialize fehlgeschlagen", "Serialize failed")); return }
         File(filesDir, "slot$slot.state").writeBytes(state)
         File(filesDir, "slot$slot.meta").writeText("$frame\n${movie.toJson()}")
-        toast("Slot $slot gespeichert (Frame $frame)")
+        toast(L.t("Slot $slot gespeichert (Frame $frame)", "Slot $slot saved (frame $frame)"))
     }
     private fun loadSlot() {
         val sf = File(filesDir, "slot$slot.state"); val mf = File(filesDir, "slot$slot.meta")
-        if (!sf.exists()) { toast("Slot $slot leer"); return }
+        if (!sf.exists()) { toast(L.t("Slot $slot leer", "Slot $slot is empty")); return }
         pause()
         if (Native.unserialize(sf.readBytes())) {
             val lines = mf.readText().split("\n", limit = 2)
             frame = lines[0].toIntOrNull() ?: 0
             if (lines.size > 1) runCatching { movie.loadJson(lines[1]) }
             snapshots.keys.removeAll { it > frame }; snapshotAt(frame)
-            toast("Slot $slot geladen (Frame $frame)"); refresh()
-        } else toast("Load fehlgeschlagen")
+            toast(L.t("Slot $slot geladen (Frame $frame)", "Slot $slot loaded (frame $frame)")); refresh()
+        } else toast(L.t("Load fehlgeschlagen", "Load failed"))
     }
     private fun autosave() {
         runCatching { File(filesDir, "autosave.json").writeText(movie.toJson()) }
@@ -463,17 +501,75 @@ class MainActivity : Activity() {
                 REQ_MOVIE_LOAD -> {
                     val text = contentResolver.openInputStream(uri)!!.bufferedReader().readText()
                     pause(); movie.loadJson(text); snapshots.keys.removeAll { it > 0 }
-                    seekTo(0); toast("Movie geladen: ${movie.inputs.size} Frames")
+                    seekTo(0); toast(L.t("Movie geladen: ${movie.inputs.size} Frames", "Movie loaded: ${movie.inputs.size} frames"))
                 }
                 REQ_MOVIE_SAVE -> contentResolver.openOutputStream(uri)!!.use {
                     it.write(movie.toJson().toByteArray()) }
                 REQ_SMV -> contentResolver.openOutputStream(uri)!!.use { it.write(movie.toSmv()) }
+                REQ_SMV_LOAD -> {
+                    val bytes = contentResolver.openInputStream(uri)!!.readBytes()
+                    pause(); movie.loadSmv(bytes); snapshots.keys.removeAll { it > 0 }
+                    seekTo(0)
+                    toast(L.t(".smv geladen: ${movie.inputs.size} Frames",
+                        ".smv loaded: ${movie.inputs.size} frames"))
+                }
+                REQ_VIDEO -> { exportVideo(uri); return }
             }
-        }.onFailure { toast("Fehler: ${it.message}") }
+        }.onFailure { toast(L.t("Fehler: ${it.message}", "Error: ${it.message}")) }
         refresh()
     }
+    // ---- video export (background, cancelable, progress dialog) ----
+    private fun exportVideo(uri: Uri) {
+        pause()
+        val savedState = Native.serialize()
+        val savedFrame = frame
+        val tmp = File(cacheDir, "export.mp4")
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = movie.inputs.size; setPadding(48, 32, 48, 8)
+        }
+        val label = TextView(this).apply { setPadding(48, 8, 48, 24) }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; addView(progress); addView(label)
+        }
+        lateinit var exporter: VideoExporter
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(L.t("🎬 Video rendern…", "🎬 Rendering video…"))
+            .setView(container).setCancelable(false)
+            .setNegativeButton(L.t("Abbrechen", "Cancel")) { _, _ -> exporter.cancelled.set(true) }
+            .show()
+        exporter = VideoExporter(movie, tmp) { done, total ->
+            runOnUiThread {
+                progress.progress = done
+                label.text = L.t("Frame $done / $total", "Frame $done / $total")
+            }
+        }
+        Thread {
+            var ok = false; var error: String? = null
+            try {
+                snapshots[0]?.let { Native.unserialize(it) }
+                discardAudio()
+                ok = exporter.export()
+                if (ok) contentResolver.openOutputStream(uri)!!.use { out ->
+                    tmp.inputStream().use { it.copyTo(out) }
+                }
+            } catch (e: Exception) { error = e.message }
+            tmp.delete()
+            runOnUiThread {
+                dialog.dismiss()
+                if (savedState != null) Native.unserialize(savedState)
+                frame = savedFrame; discardAudio(); flushAudio(); refresh()
+                toast(when {
+                    ok -> L.t("🎬 Video exportiert", "🎬 Video exported")
+                    exporter.cancelled.get() -> L.t("Export abgebrochen", "Export cancelled")
+                    else -> L.t("Export fehlgeschlagen: $error", "Export failed: $error")
+                })
+            }
+        }.start()
+    }
+
     companion object {
         const val REQ_ROM = 1; const val REQ_MOVIE_LOAD = 2
         const val REQ_MOVIE_SAVE = 3; const val REQ_SMV = 4
+        const val REQ_SMV_LOAD = 5; const val REQ_VIDEO = 6
     }
 }
