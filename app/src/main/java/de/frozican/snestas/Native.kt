@@ -10,6 +10,9 @@ object Native {
     external fun serialize(): ByteArray?
     external fun unserialize(data: ByteArray): Boolean
     external fun readRam(addr: Int, len: Int): ByteArray?
+    external fun audioRate(): Int
+    /** Drains buffered stereo int16 samples from the core. */
+    external fun getAudio(): ShortArray
     external fun lastError(): String
 }
 

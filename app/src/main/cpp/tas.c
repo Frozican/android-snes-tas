@@ -29,6 +29,9 @@ static size_t (*p_ser_size)(void); static bool (*p_serialize)(void*,size_t);
 static bool (*p_unserialize)(const void*,size_t);
 static void* (*p_mem_data)(unsigned); static size_t (*p_mem_size)(unsigned);
 static void (*p_set_port)(unsigned,unsigned);
+struct av_info { struct { unsigned base_width,base_height,max_width,max_height; float aspect_ratio; } geometry;
+                 struct { double fps; double sample_rate; } timing; };
+static void (*p_av_info)(struct av_info*);
 
 static int buttons=0;
 static int pixel_format=2; // 0=0RGB1555 1=XRGB8888 2=RGB565
@@ -71,8 +74,18 @@ static void video_cb(const void*data,unsigned w,unsigned h,size_t pitch){
         }
     }
 }
-static void audio_cb(int16_t l,int16_t r){(void)l;(void)r;}
-static size_t audio_batch_cb(const int16_t*d,size_t f){(void)d;return f;}
+// Audio ring buffer: core pushes stereo int16 samples, Java drains via getAudio().
+#define AUDIO_CAP (48000*2) // ~1s stereo, drop oldest on overflow
+static int16_t audio_buf[AUDIO_CAP];
+static int audio_head=0, audio_len=0;
+static void audio_push(const int16_t*d,int samples){
+    for(int i=0;i<samples;i++){
+        if(audio_len<AUDIO_CAP){ audio_buf[(audio_head+audio_len)%AUDIO_CAP]=d[i]; audio_len++; }
+        else { audio_buf[audio_head]=d[i]; audio_head=(audio_head+1)%AUDIO_CAP; }
+    }
+}
+static void audio_cb(int16_t l,int16_t r){ int16_t s[2]={l,r}; audio_push(s,2); }
+static size_t audio_batch_cb(const int16_t*d,size_t f){ audio_push(d,(int)f*2); return f; }
 static void poll_cb(void){}
 static int16_t state_cb(unsigned port,unsigned device,unsigned index,unsigned id){
     (void)index;
@@ -109,6 +122,7 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_snestas_Native_init(JNIEnv*env,jobje
         p_unserialize=dlsym(core,"retro_unserialize");
         p_mem_data=dlsym(core,"retro_get_memory_data"); p_mem_size=dlsym(core,"retro_get_memory_size");
         p_set_port=dlsym(core,"retro_set_controller_port_device");
+        p_av_info=dlsym(core,"retro_get_system_av_info");
         if(!p_set_env||!p_load||!p_run){ snprintf(last_error,sizeof last_error,"core symbols missing"); goto fail; }
         p_set_env(env_cb); p_set_video(video_cb); p_set_audio(audio_cb);
         p_set_audio_batch(audio_batch_cb); p_set_poll(poll_cb); p_set_state(state_cb);
@@ -119,6 +133,7 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_snestas_Native_init(JNIEnv*env,jobje
     fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
     void*buf=malloc(sz); if(fread(buf,1,sz,f)!=(size_t)sz){} fclose(f);
     struct game_info gi={rp,buf,(size_t)sz,NULL};
+    audio_head=0; audio_len=0;
     bool ok=p_load(&gi);
     // keep buf leaked intentionally: some cores reference it
     if(p_set_port) p_set_port(0,1);
@@ -138,6 +153,22 @@ JNIEXPORT void JNICALL Java_de_frozican_snestas_Native_runFrame(JNIEnv*env,jobje
     buttons=btn; if(p_run) p_run();
 }
 JNIEXPORT void JNICALL Java_de_frozican_snestas_Native_reset(JNIEnv*env,jobject thiz){ if(p_reset)p_reset(); }
+JNIEXPORT jint JNICALL Java_de_frozican_snestas_Native_audioRate(JNIEnv*env,jobject thiz){
+    if(!p_av_info) return 32040;
+    struct av_info av; memset(&av,0,sizeof av); p_av_info(&av);
+    int r=(int)(av.timing.sample_rate+0.5);
+    return r>0?r:32040;
+}
+JNIEXPORT jshortArray JNICALL Java_de_frozican_snestas_Native_getAudio(JNIEnv*env,jobject thiz){
+    jshortArray a=(*env)->NewShortArray(env,audio_len);
+    if(audio_len>0){
+        int first=AUDIO_CAP-audio_head; if(first>audio_len)first=audio_len;
+        (*env)->SetShortArrayRegion(env,a,0,first,(jshort*)(audio_buf+audio_head));
+        if(audio_len>first) (*env)->SetShortArrayRegion(env,a,first,audio_len-first,(jshort*)audio_buf);
+    }
+    audio_head=0; audio_len=0;
+    return a;
+}
 JNIEXPORT jintArray JNICALL Java_de_frozican_snestas_Native_frameInfo(JNIEnv*env,jobject thiz){
     jintArray a=(*env)->NewIntArray(env,2); jint v[2]={fb_w,fb_h};
     (*env)->SetIntArrayRegion(env,a,0,2,v); return a;

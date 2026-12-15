@@ -8,6 +8,9 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -16,6 +19,8 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -28,7 +33,7 @@ class GameView(ctx: android.content.Context) : View(ctx) {
         c.drawColor(Color.BLACK)
         val b = bitmap ?: run {
             paint.color = Color.WHITE; paint.textSize = 44f
-            c.drawText("ROM laden (Button oben)", 40f, height / 2f, paint); return
+            c.drawText("☰ Menü → ROM laden", 40f, height / 2f, paint); return
         }
         val scale = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
         val w = (b.width * scale).toInt(); val h = (b.height * scale).toInt()
@@ -61,6 +66,12 @@ class MainActivity : Activity() {
     private lateinit var modeBtn: Button
     private lateinit var speedBtn: Button
     private lateinit var slotBtn: Button
+    private lateinit var drawer: LinearLayout
+    private lateinit var scrim: View
+    private var soundOn = true
+    private var ramWatch = true
+    private var audioTrack: AudioTrack? = null
+    private var audioRate = 0
 
     private val tick = object : Runnable {
         override fun run() {
@@ -71,44 +82,45 @@ class MainActivity : Activity() {
             var n = accumulator.toInt(); accumulator -= n
             if (n > 240) n = 240
             repeat(n) { stepFrame() }
-            if (n > 0) refresh()
+            if (n > 0) { pumpAudio(); refresh() }
             handler.postDelayed(this, 8)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        soundOn = prefs.getBoolean("sound", true)
+        ramWatch = prefs.getBoolean("ram", true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(18, 18, 24))
         }
+        // top bar with hamburger menu
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.rgb(28, 28, 40)); setPadding(4, 4, 12, 4)
+        }
+        topBar.addView(Button(this).apply {
+            text = "☰"; textSize = 22f; setPadding(18, 2, 18, 2)
+            setOnClickListener { setDrawer(true) }
+        })
+        topBar.addView(TextView(this).apply {
+            text = "SNES TAS"; setTextColor(Color.WHITE); textSize = 18f
+        })
+        root.addView(topBar)
         game = GameView(this)
         root.addView(game, LinearLayout.LayoutParams(-1, 0, 1.15f))
         info = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 14f; setPadding(16, 6, 16, 6)
-            text = "SNES TAS — ROM laden"
+            text = "SNES TAS — ☰ Menü → ROM laden"
         }
         root.addView(info)
         root.addView(row(
-            btn("ROM") { pickFile(REQ_ROM) },
             btn("▶ Play") { togglePlay() }.also { playBtn = it },
-            btn("Frame ›") { pause(); stepFrame(); refresh() },
+            btn("Frame ›") { pause(); stepFrame(); discardAudio(); refresh() },
             btn("‹‹ 60") { pause(); seekTo(maxOf(0, frame - 60)) },
-            btn("Reset") { pause(); seekTo(0) },
-        ))
-        root.addView(row(
             btn("▶ PLAYBACK") { recordMode = !recordMode; updateLabels() }.also { modeBtn = it },
             btn("1×") { speedIdx = (speedIdx + 1) % speeds.size; updateLabels() }.also { speedBtn = it },
-            btn("Slot 1") { slot = slot % 4 + 1; updateLabels() }.also { slotBtn = it },
-            btn("Save") { saveSlot() },
-            btn("Load") { loadSlot() },
-        ))
-        root.addView(row(
-            btn("Movie ↓") { createFile(REQ_MOVIE_SAVE, "movie.json", "application/json") },
-            btn("Movie ↑") { pickFile(REQ_MOVIE_LOAD) },
-            btn(".smv ↓") { createFile(REQ_SMV, "movie.smv", "application/octet-stream") },
-            btn("Zoom +") { piano.zoom(1.3f) },
-            btn("Zoom −") { piano.zoom(1 / 1.3f) },
-            btn("?") { help() },
         ))
         // live gamepad (for REC mode)
         root.addView(row(
@@ -126,7 +138,19 @@ class MainActivity : Activity() {
             onSeek = { f -> pause(); seekTo(f) }
         }
         root.addView(piano, LinearLayout.LayoutParams(-1, 0, 1f))
-        setContentView(root)
+        // drawer overlay: scrim + sliding menu panel from the left
+        val frameLayout = FrameLayout(this)
+        frameLayout.addView(root, FrameLayout.LayoutParams(-1, -1))
+        scrim = View(this).apply {
+            setBackgroundColor(Color.argb(150, 0, 0, 0)); visibility = View.GONE
+            setOnClickListener { setDrawer(false) }
+        }
+        frameLayout.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        drawer = buildDrawer()
+        frameLayout.addView(drawer, FrameLayout.LayoutParams(
+            (resources.displayMetrics.widthPixels * 0.78).toInt(), -1, Gravity.START))
+        drawer.post { drawer.translationX = -drawer.width.toFloat(); drawer.visibility = View.GONE }
+        setContentView(frameLayout)
         // restore previous ROM + movie if present
         val romFile = File(filesDir, "rom.sfc")
         val movieFile = File(filesDir, "autosave.json")
@@ -154,11 +178,133 @@ class MainActivity : Activity() {
             true
         }
     }
+    private fun setDrawer(open: Boolean) {
+        if (open) {
+            drawer.visibility = View.VISIBLE; scrim.visibility = View.VISIBLE
+            drawer.animate().translationX(0f).setDuration(180).start()
+        } else {
+            scrim.visibility = View.GONE
+            drawer.animate().translationX(-drawer.width.toFloat()).setDuration(180)
+                .withEndAction { drawer.visibility = View.GONE }.start()
+        }
+    }
+    @Deprecated("back closes drawer first")
+    override fun onBackPressed() {
+        if (drawer.visibility == View.VISIBLE) setDrawer(false) else super.onBackPressed()
+    }
+    private fun menuItem(label: String, action: () -> Unit) = Button(this).apply {
+        text = label; textSize = 16f; gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        setPadding(36, 22, 16, 22)
+        setOnClickListener { setDrawer(false); action() }
+    }
+    private fun menuHeader(label: String) = TextView(this).apply {
+        text = label; setTextColor(Color.rgb(150, 150, 175)); textSize = 13f
+        setPadding(36, 26, 16, 6)
+    }
+    private fun buildDrawer(): LinearLayout {
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        lateinit var soundItem: Button
+        lateinit var ramItem: Button
+        lateinit var speedItem: Button
+        fun soundLabel() = "🔊 Ton: ${if (soundOn) "AN" else "AUS"}"
+        fun ramLabel() = "RAM-Watch: ${if (ramWatch) "AN" else "AUS"}"
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(26, 26, 38))
+        }
+        panel.addView(TextView(this).apply {
+            text = "🍄 SNES TAS"; setTextColor(Color.WHITE); textSize = 20f
+            setPadding(36, 36, 16, 4)
+        })
+        panel.addView(menuHeader("DATEI"))
+        panel.addView(menuItem("📂 ROM laden") { pickFile(REQ_ROM) })
+        panel.addView(menuItem("💾 Movie speichern (JSON)") {
+            createFile(REQ_MOVIE_SAVE, "movie.json", "application/json") })
+        panel.addView(menuItem("📥 Movie laden (JSON)") { pickFile(REQ_MOVIE_LOAD) })
+        panel.addView(menuItem("⬇ .smv exportieren") {
+            createFile(REQ_SMV, "movie.smv", "application/octet-stream") })
+        panel.addView(menuHeader("SAVESTATES"))
+        panel.addView(menuItem("Slot wählen (1–4)") {
+            slot = slot % 4 + 1; updateLabels(); toast("Slot $slot") }
+            .also { slotBtn = it })
+        panel.addView(menuItem("💾 Savestate speichern") { saveSlot() })
+        panel.addView(menuItem("📥 Savestate laden") { loadSlot() })
+        panel.addView(menuItem("↺ Reset (Frame 0)") { pause(); seekTo(0) })
+        panel.addView(menuHeader("EINSTELLUNGEN"))
+        panel.addView(menuItem("Geschwindigkeit: 1×") {
+            speedIdx = (speedIdx + 1) % speeds.size; updateLabels()
+            speedItem.text = "Geschwindigkeit: ${speeds[speedIdx]}×" }
+            .also { speedItem = it })
+        panel.addView(menuItem(soundLabel()) {
+            soundOn = !soundOn
+            prefs.edit().putBoolean("sound", soundOn).apply()
+            soundItem.text = soundLabel()
+            if (!soundOn) flushAudio()
+            toast(if (soundOn) "Ton an" else "Ton aus") }
+            .also { soundItem = it })
+        panel.addView(menuItem(ramLabel()) {
+            ramWatch = !ramWatch
+            prefs.edit().putBoolean("ram", ramWatch).apply()
+            ramItem.text = ramLabel(); refresh() }
+            .also { ramItem = it })
+        panel.addView(menuItem("Piano Roll Zoom +") { piano.zoom(1.3f) })
+        panel.addView(menuItem("Piano Roll Zoom −") { piano.zoom(1 / 1.3f) })
+        panel.addView(menuHeader("INFO"))
+        panel.addView(menuItem("❓ Hilfe") { help() })
+        panel.addView(menuItem("ℹ Über") { about() })
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(ScrollView(this@MainActivity).apply { addView(panel) },
+                LinearLayout.LayoutParams(-1, -1))
+        }
+    }
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.3.0").setMessage(
+        "Chimera-artiges TAS-Tool fürs Handy.\n" +
+        "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
+        "Movie JSON + .smv-Export.\nCore: snes9x (libretro).\n" +
+        "ROMs lädst du selbst (eigene .sfc/.smc).\n" +
+        "github.com/Frozican/android-snes-tas"
+    ).setPositiveButton("OK", null).show()
+
+    // ---- audio (AudioTrack, stereo int16 from core) ----
+    private fun ensureAudio() {
+        if (!romLoaded) return
+        val rate = Native.audioRate()
+        if (audioTrack != null && rate == audioRate) return
+        audioTrack?.release(); audioTrack = null; audioRate = rate
+        val minBuf = AudioTrack.getMinBufferSize(rate,
+            AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioFormat(AudioFormat.Builder()
+                .setSampleRate(rate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setBufferSizeInBytes(maxOf(minBuf, rate / 5 * 4))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+    }
+    private fun pumpAudio() {
+        val samples = Native.getAudio()
+        if (!soundOn || samples.isEmpty()) return
+        ensureAudio()
+        val t = audioTrack ?: return
+        if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
+        t.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+    }
+    private fun discardAudio() { if (romLoaded) Native.getAudio() }
+    private fun flushAudio() {
+        discardAudio()
+        audioTrack?.let { runCatching { it.pause(); it.flush() } }
+    }
+
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
     private fun updateLabels() {
         modeBtn.text = if (recordMode) "● REC" else "▶ PLAYBACK"
         speedBtn.text = "${speeds[speedIdx]}×"
-        slotBtn.text = "Slot $slot"
+        slotBtn.text = "Slot wählen: aktuell $slot"
         playBtn.text = if (playing) "⏸ Pause" else "▶ Play"
     }
     private fun help() = AlertDialog.Builder(this).setTitle("SNES TAS Hilfe").setMessage(
@@ -174,7 +320,8 @@ class MainActivity : Activity() {
         "5. Movie ↓/↑ = JSON speichern/laden, .smv ↓ = Snes9x-Export " +
         "(Sync in Snes9x-rr nicht garantiert).\n" +
         "RAM-Anzeige: SMW Mario X/Y/Speed + Gamemode.\n" +
-        "Kein Ton in v0.2. Core: snes9x (libretro)."
+        "☰-Menü oben links: ROM/Movie/Savestates/Einstellungen (Ton, Speed, RAM).\n" +
+        "Core: snes9x (libretro)."
     ).setPositiveButton("OK", null).show()
 
     // ---- emulation core glue ----
@@ -191,6 +338,7 @@ class MainActivity : Activity() {
             Native.runFrame(0) // first picture; counts as frame 0 input? no: undo below
             // re-init state to true frame 0 for clean TAS start
             snapshots[0]?.let { Native.unserialize(it) }
+            audioTrack?.release(); audioTrack = null; audioRate = 0; discardAudio()
             toast("ROM geladen: $name"); refresh()
         } else toast("ROM laden fehlgeschlagen: ${Native.lastError()}")
     }
@@ -217,6 +365,7 @@ class MainActivity : Activity() {
             if (frame % 120 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
             Native.runFrame(movie.get(frame)); frame++
         }
+        discardAudio(); flushAudio()
         refresh()
     }
     private fun togglePlay() {
@@ -232,8 +381,12 @@ class MainActivity : Activity() {
         if (playing) handler.post(tick) else autosave()
         updateLabels()
     }
-    private fun pause() { if (playing) { playing = false; updateLabels(); autosave() } }
+    private fun pause() {
+        if (playing) { playing = false; updateLabels(); autosave() }
+        flushAudio()
+    }
     override fun onPause() { super.onPause(); pause() }
+    override fun onDestroy() { audioTrack?.release(); audioTrack = null; super.onDestroy() }
 
     private fun refresh() {
         if (romLoaded) {
@@ -250,9 +403,9 @@ class MainActivity : Activity() {
             fun s8(a: Int) = ram?.getOrNull(a)?.toInt() ?: 0
             val cur = movie.get(frame)
             info.text = "Frame $frame / ${movie.inputs.size}  " +
-                "${if (recordMode) "REC" else "PLAY"}  Input: ${inputToString(if (recordMode) liveButtons else cur)}\n" +
-                "SMW X=${u16(0x94)} Y=${u16(0x96)} Xspd=${s8(0x7B)} Yspd=${s8(0x7D)} " +
-                "Mode=${"%02X".format(ram?.getOrNull(0x100)?.toInt()?.and(0xFF) ?: 0)}"
+                "${if (recordMode) "REC" else "PLAY"}  Input: ${inputToString(if (recordMode) liveButtons else cur)}" +
+                if (ramWatch) "\nSMW X=${u16(0x94)} Y=${u16(0x96)} Xspd=${s8(0x7B)} Yspd=${s8(0x7D)} " +
+                    "Mode=${"%02X".format(ram?.getOrNull(0x100)?.toInt()?.and(0xFF) ?: 0)}" else ""
         }
         piano.currentFrame = frame
         game.invalidate(); piano.invalidate()

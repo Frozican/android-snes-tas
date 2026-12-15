@@ -3,7 +3,7 @@
 Chimera-artiges TAS-Tool fürs Handy: SNES-ROM laden, framegenau spielen,
 Inputs in einer Piano Roll editieren, Movie speichern.
 
-## Features (v0.1)
+## Features (v0.3)
 - ROM laden per Dateiauswahl (eigene `.sfc`/`.smc`, wird intern kopiert)
 - Play/Pause, Frame Advance, Rewind (−60 Frames), Reset/Seek
 - Geschwindigkeit 0,25× / 0,5× / 1× / 2× / 4×
@@ -19,10 +19,11 @@ Inputs in einer Piano Roll editieren, Movie speichern.
 - Movie speichern/laden als JSON, Export als Snes9x `.smv` (v1.43,
   reset-anchored; Sync in Snes9x-rr **nicht garantiert**, da libretro-snes9x
   Timing abweichen kann)
+- ☰-Menü (Drawer): ROM/Movie/Savestates/Einstellungen
+- Ton (AudioTrack, im Menü an/aus), App-Icon
 - Autosave des Movies, ROM+Movie werden beim Start wiederhergestellt
 
 ## Einschränkungen
-- Kein Ton (v0.1)
 - Nur 1 Controller, NTSC-Annahme (60 fps)
 - Core: snes9x (libretro, arm64-v8a + x86_64), Frontend eigener JNI-Code
 - Kein Lua, kein TAS-Search — du TASst selbst 😉
