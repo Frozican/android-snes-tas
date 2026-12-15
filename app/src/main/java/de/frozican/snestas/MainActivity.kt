@@ -41,7 +41,9 @@ class MainActivity : Activity() {
     private val movie = Movie()
     private var romLoaded = false
     private var playing = false
-    private var recordMode = true
+    // Default PLAYBACK: pressing Play must never overwrite existing piano-roll
+    // inputs. Only explicit REC mode records/overwrites movie frames.
+    private var recordMode = false
     private var frame = 0
     private var liveButtons = 0
     private var speedIdx = 2
@@ -94,7 +96,7 @@ class MainActivity : Activity() {
             btn("Reset") { pause(); seekTo(0) },
         ))
         root.addView(row(
-            btn("● REC") { recordMode = !recordMode; updateLabels() }.also { modeBtn = it },
+            btn("▶ PLAYBACK") { recordMode = !recordMode; updateLabels() }.also { modeBtn = it },
             btn("1×") { speedIdx = (speedIdx + 1) % speeds.size; updateLabels() }.also { speedBtn = it },
             btn("Slot 1") { slot = slot % 4 + 1; updateLabels() }.also { slotBtn = it },
             btn("Save") { saveSlot() },
@@ -171,7 +173,7 @@ class MainActivity : Activity() {
         "5. Movie ↓/↑ = JSON speichern/laden, .smv ↓ = Snes9x-Export " +
         "(Sync in Snes9x-rr nicht garantiert).\n" +
         "RAM-Anzeige: SMW Mario X/Y/Speed + Gamemode.\n" +
-        "Kein Ton in v0.1. Core: snes9x (libretro)."
+        "Kein Ton in v0.2. Core: snes9x (libretro)."
     ).setPositiveButton("OK", null).show()
 
     // ---- emulation core glue ----
@@ -218,6 +220,13 @@ class MainActivity : Activity() {
     }
     private fun togglePlay() {
         if (!romLoaded) { toast("Erst ROM laden"); return }
+        if (!playing && recordMode && frame < movie.inputs.size) {
+            // Protect existing inputs: Play over already-recorded frames is
+            // playback, not rerecording. REC can be re-enabled explicitly
+            // during playback if overwriting is really intended.
+            recordMode = false
+            toast("PLAYBACK: Inputs bleiben erhalten")
+        }
         playing = !playing; lastTick = 0; accumulator = 0.0
         if (playing) handler.post(tick) else autosave()
         updateLabels()
