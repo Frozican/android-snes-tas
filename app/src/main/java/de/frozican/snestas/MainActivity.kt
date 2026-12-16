@@ -273,7 +273,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.4.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.5.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
@@ -558,11 +558,13 @@ class MainActivity : Activity() {
                 dialog.dismiss()
                 if (savedState != null) Native.unserialize(savedState)
                 frame = savedFrame; discardAudio(); flushAudio(); refresh()
-                toast(when {
-                    ok -> L.t("🎬 Video exportiert", "🎬 Video exported")
-                    exporter.cancelled.get() -> L.t("Export abgebrochen", "Export cancelled")
-                    else -> L.t("Export fehlgeschlagen: $error", "Export failed: $error")
-                })
+                if (ok) toast(L.t("🎬 Video exportiert", "🎬 Video exported"))
+                else if (exporter.cancelled.get())
+                    toast(L.t("Export abgebrochen", "Export cancelled"))
+                else AlertDialog.Builder(this)
+                    .setTitle(L.t("Export fehlgeschlagen", "Export failed"))
+                    .setMessage(error ?: exporter.lastError ?: "unknown error")
+                    .setPositiveButton("OK", null).show()
             }
         }.start()
     }

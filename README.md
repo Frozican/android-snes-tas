@@ -3,7 +3,7 @@
 A Chimera-like TAS tool for your phone: load an SNES ROM, play frame by
 frame, edit inputs in a piano roll, and save your movie.
 
-## Features (v0.4)
+## Features (v0.5)
 - Load a ROM via file picker (your own `.sfc`/`.smc`, copied internally)
 - Play/pause, frame advance, rewind (−60 frames), reset/seek
 - Speed 0.25× / 0.5× / 1× / 2× / 4×
