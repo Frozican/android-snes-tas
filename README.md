@@ -3,7 +3,7 @@
 A Chimera-like TAS tool for your phone: load an SNES ROM, play frame by
 frame, edit inputs in a piano roll, and save your movie.
 
-## Features (v0.5)
+## Features (v0.6)
 - Load a ROM via file picker (your own `.sfc`/`.smc`, copied internally)
 - Play/pause, frame advance, rewind (−60 frames), reset/seek
 - Speed 0.25× / 0.5× / 1× / 2× / 4×
@@ -20,7 +20,7 @@ frame, edit inputs in a piano roll, and save your movie.
 - **Import and export Snes9x `.smv`** movies (v1.43/v1.51 layout,
   controller 1; sync in Snes9x-rr is **not guaranteed** because
   libretro-snes9x timing can differ)
-- **Video export**: render the movie to MP4 (H.264 + AAC, 768×672,
+- **Video export**: render the movie to MP4 (H.264 + AAC, 512×448,
   60 fps, nearest-neighbor upscale, with sound), in the background
   with progress bar and cancel button
 - ☰ hamburger menu (drawer): ROM/movie/savestates/settings

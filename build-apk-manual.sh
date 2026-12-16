@@ -40,7 +40,7 @@ mkdir -p $W/res-compiled
 $BT/aapt2 compile --dir app/src/main/res -o $W/res-compiled/res.zip || true
 $BT/aapt2 link -I $ANDROID_JAR --manifest app/src/main/AndroidManifest.xml \
   --rename-manifest-package de.frozican.snestas \
-  --min-sdk-version 26 --target-sdk-version 34 --version-code 5 --version-name 0.5.0 \
+  --min-sdk-version 26 --target-sdk-version 34 --version-code 6 --version-name 0.6.0 \
   -o $W/base.apk $W/res-compiled/res.zip
 # assemble
 mkdir -p $W/stage/lib/arm64-v8a $W/stage/lib/x86_64

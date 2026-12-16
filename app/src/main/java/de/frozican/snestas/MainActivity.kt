@@ -273,7 +273,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.5.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.6.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
@@ -537,7 +537,11 @@ class MainActivity : Activity() {
             .setView(container).setCancelable(false)
             .setNegativeButton(L.t("Abbrechen", "Cancel")) { _, _ -> exporter.cancelled.set(true) }
             .show()
-        exporter = VideoExporter(movie, tmp) { done, total ->
+        exporter = VideoExporter(movie, tmp, resetCore = {
+            // Rewind before each encode attempt (codec fallback retry).
+            snapshots[0]?.let { Native.unserialize(it) }
+            discardAudio()
+        }) { done, total ->
             runOnUiThread {
                 progress.progress = done
                 label.text = L.t("Frame $done / $total", "Frame $done / $total")

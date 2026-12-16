@@ -2,36 +2,46 @@ package de.frozican.snestas
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES20
+import android.os.Build
+import android.view.Surface
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Renders movie playback to MP4 (H.264 + AAC) with MediaCodec/MediaMuxer.
  * Frames are captured from the core at 60 fps and scaled nearest-neighbor
- * to 768x672. Must run on a background thread; the core must not be used
- * concurrently (UI playback paused). Cancel via [cancelled].
+ * to 512x448 (2x of 256x224). Must run on a background thread; the core
+ * must not be used concurrently (UI playback paused). Cancel via [cancelled].
  *
- * v0.5 fixes (broken exports on Samsung/Exynos):
- * - COLOR_FormatYUV420Flexible + getInputImage() plane strides instead of
- *   hardcoded COLOR_FormatYUV420Planar (unsupported / different layout on
- *   many Exynos encoders -> corrupt picture or encoder error).
- * - Drain until the EOS flag actually arrives (with a total timeout)
- *   instead of giving up after one 10 ms poll, which truncated the MP4
- *   and dropped the moov atom.
- * - Samples produced before both tracks exist are buffered and written
- *   in timestamp order once the muxer starts; nothing is dropped for
- *   having track -1.
- * - Input buffers are retried (draining output meanwhile) instead of
- *   silently dropping frames/audio on a 10 ms timeout.
- * - The result is verified (muxer started, video+audio samples written,
- *   file non-trivial) and failures surface via [lastError].
+ * v0.6: video goes through a Surface input rendered with OpenGL ES
+ * (eglPresentationTimeANDROID for exact 60 fps timestamps) instead of
+ * ByteBuffer/Image input. On the Galaxy A56 (Exynos) the v0.5 Image path
+ * (COLOR_FormatYUV420Flexible, queueInputBuffer with size 0) made the
+ * hardware encoder produce no samples at all ("no video samples written").
+ * If the default (hardware) encoder fails to configure/start or yields
+ * zero video samples, the export is retried automatically with the
+ * software AVC encoder (c2.android.avc.encoder / OMX.google.*) after
+ * resetting the core via [resetCore]. Failures report the codec name,
+ * input mode, resolution and queued/received/written sample counts in
+ * [lastError] so the error dialog is diagnosable from a screenshot.
  */
 class VideoExporter(
     private val movie: Movie,
     private val outFile: File,
+    private val resetCore: () -> Unit = {},
     private val onProgress: (done: Int, total: Int) -> Unit,
 ) {
     val cancelled = AtomicBoolean(false)
@@ -39,8 +49,8 @@ class VideoExporter(
         private set
 
     companion object {
-        const val OUT_W = 768
-        const val OUT_H = 672
+        const val OUT_W = 512
+        const val OUT_H = 448
         const val FPS = 60
         const val AUDIO_RATE = 44100
     }
@@ -48,250 +58,426 @@ class VideoExporter(
     fun export(): Boolean {
         val total = movie.inputs.size
         if (total == 0) { lastError = "movie has no frames"; return false }
-        val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, OUT_W, OUT_H).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        // Attempt 1: default encoder (usually hardware). Attempt 2: software.
+        val attempts = mutableListOf<String?>(null)
+        findSoftwareAvcEncoder()?.let { attempts.add(it) }
+        val errors = mutableListOf<String>()
+        for ((i, codecName) in attempts.withIndex()) {
+            if (cancelled.get()) { lastError = "cancelled"; return false }
+            // The core is consumed by an attempt; rewind before every try.
+            runCatching { resetCore() }
+            outFile.delete()
+            val attempt = Attempt(codecName)
+            if (attempt.run(total)) { lastError = null; return true }
+            if (cancelled.get()) { lastError = "cancelled"; return false }
+            errors.add("attempt ${i + 1}: ${attempt.diagnostic()}")
+            // Don't retry with the same codec the default already resolved to.
+            if (attempts.size > 1 && attempt.codecName != null &&
+                attempt.codecName == attempts[1]) break
         }
-        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val aFormat = MediaFormat.createAudioFormat(
-            MediaFormat.MIMETYPE_AUDIO_AAC, AUDIO_RATE, 2).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE,
-                MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
-        }
-        val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        lastError = errors.joinToString("\n")
+        return false
+    }
 
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        var vTrack = -1; var aTrack = -1; var muxerStarted = false
-        var videoSamples = 0; var audioSamples = 0
-        // Buffered samples produced before the muxer could start.
-        val pending = mutableListOf<Triple<Int, ByteArray, MediaCodec.BufferInfo>>()
-        fun flushPending() {
-            if (!muxerStarted) return
-            // Timestamp order across tracks; per-track order is preserved
-            // because each track's samples arrive with increasing pts.
-            pending.sortBy { it.third.presentationTimeUs }
-            for ((track, bytes, bi) in pending) {
-                muxer.writeSampleData(track, ByteBuffer.wrap(bytes), bi)
-                if (track == vTrack) videoSamples++ else audioSamples++
+    /** Name of a software AVC encoder, or null if none is advertised. */
+    private fun findSoftwareAvcEncoder(): String? {
+        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { info ->
+                info.isEncoder &&
+                    info.supportedTypes.any {
+                        it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true)
+                    } &&
+                    (info.name.startsWith("c2.android.") ||
+                        info.name.startsWith("OMX.google.") ||
+                        (Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly))
             }
-            pending.clear()
-        }
-        fun maybeStart() {
-            if (!muxerStarted && vTrack >= 0 && aTrack >= 0) {
-                muxer.start(); muxerStarted = true; flushPending()
-            }
-        }
-        /** Drain available output. Returns true once the EOS sample was seen. */
-        fun drain(codec: MediaCodec, isVideo: Boolean, timeoutUs: Long): Boolean {
-            val info = MediaCodec.BufferInfo()
-            while (true) {
-                val idx = codec.dequeueOutputBuffer(info, timeoutUs)
-                when {
-                    idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val t = muxer.addTrack(codec.outputFormat)
-                        if (isVideo) vTrack = t else aTrack = t
-                        maybeStart()
-                    }
-                    idx >= 0 -> {
-                        val buf = codec.getOutputBuffer(idx)
-                        if (buf != null && info.size > 0 &&
-                            info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                            buf.position(info.offset); buf.limit(info.offset + info.size)
-                            val track = if (isVideo) vTrack else aTrack
-                            if (track < 0) {
-                                // Format change not seen yet for this track;
-                                // keep the sample, track is assigned on flush
-                                // via the isVideo marker encoded as -2/-3.
-                                val bytes = ByteArray(info.size); buf.get(bytes)
-                                val bi = MediaCodec.BufferInfo().apply {
-                                    set(0, info.size, info.presentationTimeUs, info.flags)
-                                }
-                                pending.add(Triple(if (isVideo) -2 else -3, bytes, bi))
-                            } else if (muxerStarted) {
-                                muxer.writeSampleData(track, buf, info)
-                                if (isVideo) videoSamples++ else audioSamples++
-                            } else {
-                                val bytes = ByteArray(info.size); buf.get(bytes)
-                                val bi = MediaCodec.BufferInfo().apply {
-                                    set(0, info.size, info.presentationTimeUs, info.flags)
-                                }
-                                pending.add(Triple(track, bytes, bi))
-                            }
-                        }
-                        val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                        codec.releaseOutputBuffer(idx, false)
-                        if (eos) return true
-                    }
-                    else -> return false
-                }
-            }
-        }
-        // Resolve placeholder tracks (-2 video / -3 audio) before flushing.
-        fun resolvePendingTracks() {
-            for (i in pending.indices) {
-                val (track, bytes, bi) = pending[i]
-                if (track == -2 && vTrack >= 0) pending[i] = Triple(vTrack, bytes, bi)
-                if (track == -3 && aTrack >= 0) pending[i] = Triple(aTrack, bytes, bi)
-            }
-        }
-        /** Dequeue an input buffer, draining output while waiting. -1 on cancel/timeout. */
-        fun dequeueInput(codec: MediaCodec, isVideo: Boolean): Int {
-            val deadline = System.currentTimeMillis() + 10_000
-            while (!cancelled.get()) {
-                val idx = codec.dequeueInputBuffer(10_000)
-                if (idx >= 0) return idx
-                drain(codec, isVideo, 0)
-                if (System.currentTimeMillis() > deadline) return -1
-            }
-            return -1
-        }
+            .map { it.name }
+        return candidates.firstOrNull { it == "c2.android.avc.encoder" }
+            ?: candidates.firstOrNull()
+    }
 
-        vCodec.start(); aCodec.start()
-        var muxerStopped = false
-        try {
-            val srcRate = Native.audioRate().takeIf { it > 0 } ?: 32040
-            var audioPtsUs = 0L
-            val resampler = Resampler(srcRate, AUDIO_RATE)
-            for (f in 0 until total) {
-                if (cancelled.get()) { lastError = "cancelled"; return false }
-                Native.runFrame(movie.get(f))
-                val infoArr = Native.frameInfo(); val sw = infoArr[0]; val sh = infoArr[1]
-                val pixels = Native.getFrame()
-                // queue video via the encoder's Image planes (stride-aware)
-                val vIdx = dequeueInput(vCodec, true)
-                if (vIdx < 0) { lastError = "video encoder input timeout at frame $f"; return false }
-                val image = vCodec.getInputImage(vIdx)
-                if (image != null) {
-                    fillImage(image, pixels, sw, sh)
-                    vCodec.queueInputBuffer(vIdx, 0, 0, f * 1_000_000L / FPS, 0)
-                } else {
-                    // Fallback: raw I420 bytes (some encoders expose no Image).
-                    val yuv = argbToI420(pixels, sw, sh)
-                    val buf = vCodec.getInputBuffer(vIdx)!!
-                    buf.clear(); buf.put(yuv)
-                    vCodec.queueInputBuffer(vIdx, 0, yuv.size, f * 1_000_000L / FPS, 0)
-                }
-                // queue audio (resampled to 44.1 kHz), retrying instead of dropping
-                val pcm = resampler.process(Native.getAudio())
-                var off = 0
-                while (off < pcm.size) {
-                    val aIdx = dequeueInput(aCodec, false)
-                    if (aIdx < 0) { lastError = "audio encoder input timeout at frame $f"; return false }
-                    val buf = aCodec.getInputBuffer(aIdx)!!
-                    val chunk = minOf(buf.capacity(), pcm.size - off)
-                    buf.clear(); buf.put(pcm, off, chunk)
-                    aCodec.queueInputBuffer(aIdx, 0, chunk, audioPtsUs, 0)
-                    audioPtsUs += chunk / 4 * 1_000_000L / AUDIO_RATE // stereo s16 = 4 B/frame
-                    off += chunk
-                }
-                drain(vCodec, true, 0); drain(aCodec, false, 0)
-                resolvePendingTracks(); flushPending()
-                if (f % 30 == 0 || f == total - 1) onProgress(f + 1, total)
-            }
-            // End of stream on both encoders (retry, never silently skip).
-            val vEos = dequeueInput(vCodec, true)
-            if (vEos < 0) { lastError = "video EOS input timeout"; return false }
-            vCodec.queueInputBuffer(vEos, 0, 0,
-                total * 1_000_000L / FPS, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            val aEos = dequeueInput(aCodec, false)
-            if (aEos < 0) { lastError = "audio EOS input timeout"; return false }
-            aCodec.queueInputBuffer(aEos, 0, 0,
-                audioPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            // Drain until EOS actually arrives from each encoder.
-            var vDone = false; var aDone = false
-            val deadline = System.currentTimeMillis() + 15_000
-            while ((!vDone || !aDone) && System.currentTimeMillis() < deadline) {
-                if (!vDone) vDone = drain(vCodec, true, 10_000)
-                if (!aDone) aDone = drain(aCodec, false, 10_000)
-                resolvePendingTracks(); flushPending()
-            }
-            if (!vDone || !aDone) {
-                lastError = "encoder EOS timeout (video=$vDone audio=$aDone)"
-                return false
-            }
-            resolvePendingTracks(); flushPending()
-            if (!muxerStarted) { lastError = "muxer never started (vTrack=$vTrack aTrack=$aTrack)"; return false }
-            if (pending.isNotEmpty()) { lastError = "${pending.size} samples could not be written"; return false }
-            // Stop the muxer here so the file is finalized before verifying.
+    /** One encode attempt with a specific video codec (null = default). */
+    private inner class Attempt(private val requestedCodec: String?) {
+        var codecName: String? = null
+            private set
+        private var framesQueued = 0
+        private var videoReceived = 0
+        private var videoSamples = 0
+        private var audioSamples = 0
+        private var error: String? = null
+
+        fun diagnostic(): String =
+            "codec=${codecName ?: requestedCodec ?: "default"} input=surface " +
+                "${OUT_W}x$OUT_H queued=$framesQueued received=$videoReceived " +
+                "written=$videoSamples audio=$audioSamples" +
+                (error?.let { " error=$it" } ?: "")
+
+        fun run(total: Int): Boolean {
+            var vCodec: MediaCodec? = null
+            var aCodec: MediaCodec? = null
+            var inputSurface: Surface? = null
+            var gl: GlSurface? = null
+            var muxer: MediaMuxer? = null
+            var muxerStarted = false
+            var muxerStopped = false
             try {
-                muxer.stop(); muxerStopped = true
+                val vFormat = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC, OUT_W, OUT_H).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                }
+                vCodec = if (requestedCodec != null)
+                    MediaCodec.createByCodecName(requestedCodec)
+                else
+                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                codecName = vCodec.name
+                vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurface = vCodec.createInputSurface()
+
+                val aFormat = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC, AUDIO_RATE, 2).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                }
+                aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+
+                muxer = MediaMuxer(outFile.absolutePath,
+                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                var vTrack = -1; var aTrack = -1
+                // Samples produced before the muxer could start.
+                val pending = mutableListOf<Triple<Int, ByteArray, MediaCodec.BufferInfo>>()
+                fun flushPending() {
+                    if (!muxerStarted) return
+                    pending.sortBy { it.third.presentationTimeUs }
+                    for ((track, bytes, bi) in pending) {
+                        muxer.writeSampleData(track, ByteBuffer.wrap(bytes), bi)
+                        if (track == vTrack) videoSamples++ else audioSamples++
+                    }
+                    pending.clear()
+                }
+                fun maybeStart() {
+                    if (!muxerStarted && vTrack >= 0 && aTrack >= 0) {
+                        muxer.start(); muxerStarted = true; flushPending()
+                    }
+                }
+                /** Drain available output. True once the EOS sample was seen. */
+                fun drain(codec: MediaCodec, isVideo: Boolean, timeoutUs: Long): Boolean {
+                    val info = MediaCodec.BufferInfo()
+                    while (true) {
+                        val idx = codec.dequeueOutputBuffer(info, timeoutUs)
+                        when {
+                            idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val t = muxer.addTrack(codec.outputFormat)
+                                if (isVideo) vTrack = t else aTrack = t
+                                // Resolve placeholder tracks (-2/-3).
+                                for (i in pending.indices) {
+                                    val (track, bytes, bi) = pending[i]
+                                    if (track == -2 && vTrack >= 0)
+                                        pending[i] = Triple(vTrack, bytes, bi)
+                                    if (track == -3 && aTrack >= 0)
+                                        pending[i] = Triple(aTrack, bytes, bi)
+                                }
+                                maybeStart()
+                            }
+                            idx >= 0 -> {
+                                val buf = codec.getOutputBuffer(idx)
+                                if (buf != null && info.size > 0 &&
+                                    info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                                    if (isVideo) videoReceived++
+                                    buf.position(info.offset)
+                                    buf.limit(info.offset + info.size)
+                                    val track = if (isVideo) vTrack else aTrack
+                                    if (track < 0 || !muxerStarted) {
+                                        val bytes = ByteArray(info.size); buf.get(bytes)
+                                        val bi = MediaCodec.BufferInfo().apply {
+                                            set(0, info.size, info.presentationTimeUs, info.flags)
+                                        }
+                                        pending.add(Triple(
+                                            if (track >= 0) track else if (isVideo) -2 else -3,
+                                            bytes, bi))
+                                    } else {
+                                        muxer.writeSampleData(track, buf, info)
+                                        if (isVideo) videoSamples++ else audioSamples++
+                                    }
+                                }
+                                val eos = info.flags and
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                                codec.releaseOutputBuffer(idx, false)
+                                if (eos) return true
+                            }
+                            else -> return false
+                        }
+                    }
+                }
+                /** Dequeue an audio input buffer, draining output meanwhile. */
+                fun dequeueAudioInput(): Int {
+                    val deadline = System.currentTimeMillis() + 10_000
+                    while (!cancelled.get()) {
+                        val idx = aCodec.dequeueInputBuffer(10_000)
+                        if (idx >= 0) return idx
+                        drain(aCodec, false, 0)
+                        if (System.currentTimeMillis() > deadline) return -1
+                    }
+                    return -1
+                }
+
+                vCodec.start(); aCodec.start()
+                gl = GlSurface(inputSurface)
+                val srcRate = Native.audioRate().takeIf { it > 0 } ?: 32040
+                var audioPtsUs = 0L
+                val resampler = Resampler(srcRate, AUDIO_RATE)
+                for (f in 0 until total) {
+                    if (cancelled.get()) { error = "cancelled"; return false }
+                    Native.runFrame(movie.get(f))
+                    val infoArr = Native.frameInfo()
+                    val sw = infoArr[0]; val sh = infoArr[1]
+                    val pixels = Native.getFrame()
+                    gl.drawFrame(pixels, sw, sh, f * 1_000_000L / FPS)
+                    framesQueued++
+                    // Queue audio (resampled to 44.1 kHz), retrying, never dropping.
+                    val pcm = resampler.process(Native.getAudio())
+                    var off = 0
+                    while (off < pcm.size) {
+                        val aIdx = dequeueAudioInput()
+                        if (aIdx < 0) {
+                            error = "audio encoder input timeout at frame $f"
+                            return false
+                        }
+                        val buf = aCodec.getInputBuffer(aIdx)!!
+                        val chunk = minOf(buf.capacity(), pcm.size - off)
+                        buf.clear(); buf.put(pcm, off, chunk)
+                        aCodec.queueInputBuffer(aIdx, 0, chunk, audioPtsUs, 0)
+                        audioPtsUs += chunk / 4 * 1_000_000L / AUDIO_RATE
+                        off += chunk
+                    }
+                    drain(vCodec, true, 0); drain(aCodec, false, 0)
+                    flushPending()
+                    if (f % 30 == 0 || f == total - 1) onProgress(f + 1, total)
+                }
+                // End of stream: surface signal for video, EOS buffer for audio.
+                vCodec.signalEndOfInputStream()
+                val aEos = dequeueAudioInput()
+                if (aEos < 0) { error = "audio EOS input timeout"; return false }
+                aCodec.queueInputBuffer(aEos, 0, 0, audioPtsUs,
+                    MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                var vDone = false; var aDone = false
+                val deadline = System.currentTimeMillis() + 15_000
+                while ((!vDone || !aDone) && System.currentTimeMillis() < deadline) {
+                    if (!vDone) vDone = drain(vCodec, true, 10_000)
+                    if (!aDone) aDone = drain(aCodec, false, 10_000)
+                    flushPending()
+                }
+                if (!vDone || !aDone) {
+                    error = "encoder EOS timeout (video=$vDone audio=$aDone)"
+                    return false
+                }
+                flushPending()
+                if (!muxerStarted) {
+                    error = "muxer never started (vTrack=$vTrack aTrack=$aTrack)"
+                    return false
+                }
+                if (pending.isNotEmpty()) {
+                    error = "${pending.size} samples could not be written"
+                    return false
+                }
+                try {
+                    muxer.stop(); muxerStopped = true
+                } catch (e: Exception) {
+                    error = "muxer stop failed: ${e.message}"; return false
+                }
+                if (videoSamples == 0) { error = "no video samples written"; return false }
+                if (outFile.length() < 1024) {
+                    error = "output file too small (${outFile.length()} bytes)"
+                    return false
+                }
+                return !cancelled.get()
             } catch (e: Exception) {
-                lastError = "muxer stop failed: ${e.message}"; return false
-            }
-            if (videoSamples == 0) { lastError = "no video samples written"; return false }
-            if (outFile.length() < 1024) {
-                lastError = "output file too small (${outFile.length()} bytes, " +
-                    "video=$videoSamples audio=$audioSamples samples)"
+                error = "${e.javaClass.simpleName}: ${e.message}"
                 return false
-            }
-            return !cancelled.get()
-        } catch (e: Exception) {
-            lastError = "${e.javaClass.simpleName}: ${e.message}"
-            return false
-        } finally {
-            runCatching { vCodec.stop() }; vCodec.release()
-            runCatching { aCodec.stop() }; aCodec.release()
-            if (muxerStarted && !muxerStopped) runCatching { muxer.stop() }
-            muxer.release()
-        }
-    }
-
-    /** Scale ARGB source to OUT_W x OUT_H (nearest) into encoder Image planes. */
-    private fun fillImage(image: android.media.Image, pixels: IntArray, sw: Int, sh: Int) {
-        val planes = image.planes
-        val yPlane = planes[0]; val uPlane = planes[1]; val vPlane = planes[2]
-        val yBuf = yPlane.buffer; val uBuf = uPlane.buffer; val vBuf = vPlane.buffer
-        val valid = sw > 0 && sh > 0 && pixels.size >= sw * sh
-        for (y in 0 until OUT_H) {
-            val sy = if (valid) y * sh / OUT_H else 0
-            val yRow = y * yPlane.rowStride
-            for (x in 0 until OUT_W) {
-                val c = if (valid) pixels[sy * sw + x * sw / OUT_W] else 0
-                val r = c shr 16 and 0xFF; val g = c shr 8 and 0xFF; val b = c and 0xFF
-                val yy = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yBuf.put(yRow + x * yPlane.pixelStride, yy.coerceIn(0, 255).toByte())
-                if (x % 2 == 0 && y % 2 == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    val ci = (y / 2) * uPlane.rowStride + (x / 2) * uPlane.pixelStride
-                    val cj = (y / 2) * vPlane.rowStride + (x / 2) * vPlane.pixelStride
-                    uBuf.put(ci, u.coerceIn(0, 255).toByte())
-                    vBuf.put(cj, v.coerceIn(0, 255).toByte())
-                }
+            } finally {
+                runCatching { gl?.release() }
+                runCatching { vCodec?.stop() }; runCatching { vCodec?.release() }
+                runCatching { inputSurface?.release() }
+                runCatching { aCodec?.stop() }; runCatching { aCodec?.release() }
+                if (muxerStarted && !muxerStopped) runCatching { muxer?.stop() }
+                runCatching { muxer?.release() }
             }
         }
     }
 
-    /** Scale ARGB source to OUT_W x OUT_H (nearest) and convert to I420. */
-    private fun argbToI420(pixels: IntArray, sw: Int, sh: Int): ByteArray {
-        val ySize = OUT_W * OUT_H
-        val out = ByteArray(ySize * 3 / 2)
-        if (sw <= 0 || sh <= 0 || pixels.size < sw * sh) return out
-        for (y in 0 until OUT_H) {
-            val sy = y * sh / OUT_H
-            for (x in 0 until OUT_W) {
-                val sx = x * sw / OUT_W
-                val c = pixels[sy * sw + sx]
-                val r = c shr 16 and 0xFF; val g = c shr 8 and 0xFF; val b = c and 0xFF
-                val yy = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                out[y * OUT_W + x] = yy.coerceIn(0, 255).toByte()
-                if (x % 2 == 0 && y % 2 == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    val ci = ySize + (y / 2) * (OUT_W / 2) + x / 2
-                    out[ci] = u.coerceIn(0, 255).toByte()
-                    out[ci + ySize / 4] = v.coerceIn(0, 255).toByte()
+    /**
+     * Minimal GLES2 renderer into the encoder input surface. Presentation
+     * time is set explicitly per frame so the MP4 runs at exactly 60 fps
+     * regardless of how fast frames are rendered.
+     */
+    private class GlSurface(surface: Surface) {
+        private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+        private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+        private var program = 0
+        private var texture = 0
+        private var texW = 0
+        private var texH = 0
+
+        init {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            check(display != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay failed" }
+            val version = IntArray(2)
+            check(EGL14.eglInitialize(display, version, 0, version, 1)) {
+                "eglInitialize failed"
+            }
+            val configAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_NONE)
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            check(EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1,
+                numConfigs, 0) && numConfigs[0] > 0) { "eglChooseConfig failed" }
+            val contextAttribs = intArrayOf(
+                EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            context = EGL14.eglCreateContext(display, configs[0],
+                EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+            check(context != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
+            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+            eglSurface = EGL14.eglCreateWindowSurface(display, configs[0],
+                surface, surfaceAttribs, 0)
+            check(eglSurface != EGL14.EGL_NO_SURFACE) {
+                "eglCreateWindowSurface failed"
+            }
+            check(EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
+                "eglMakeCurrent failed"
+            }
+            program = buildProgram()
+            val textures = IntArray(1)
+            GLES20.glGenTextures(1, textures, 0)
+            texture = textures[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        }
+
+        private fun buildProgram(): Int {
+            fun shader(type: Int, src: String): Int {
+                val s = GLES20.glCreateShader(type)
+                GLES20.glShaderSource(s, src)
+                GLES20.glCompileShader(s)
+                val status = IntArray(1)
+                GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, status, 0)
+                check(status[0] != 0) {
+                    "shader compile failed: ${GLES20.glGetShaderInfoLog(s)}"
                 }
+                return s
+            }
+            val vs = """
+                attribute vec4 aPos;
+                attribute vec2 aTex;
+                varying vec2 vTex;
+                void main() { gl_Position = aPos; vTex = aTex; }
+            """.trimIndent()
+            val fs = """
+                precision mediump float;
+                varying vec2 vTex;
+                uniform sampler2D uTex;
+                void main() {
+                    gl_FragColor = texture2D(uTex, vTex);
+                }
+            """.trimIndent()
+            val p = GLES20.glCreateProgram()
+            GLES20.glAttachShader(p, shader(GLES20.GL_VERTEX_SHADER, vs))
+            GLES20.glAttachShader(p, shader(GLES20.GL_FRAGMENT_SHADER, fs))
+            GLES20.glLinkProgram(p)
+            val status = IntArray(1)
+            GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, status, 0)
+            check(status[0] != 0) {
+                "program link failed: ${GLES20.glGetProgramInfoLog(p)}"
+            }
+            return p
+        }
+
+        fun drawFrame(pixels: IntArray, sw: Int, sh: Int, ptsUs: Long) {
+            GLES20.glViewport(0, 0, OUT_W, OUT_H)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            if (sw > 0 && sh > 0 && pixels.size >= sw * sh) {
+                GLES20.glUseProgram(program)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
+                // ARGB ints -> RGBA bytes for GL upload.
+                val rgba = ByteArray(sw * sh * 4)
+                for (i in 0 until sw * sh) {
+                    val c = pixels[i]
+                    rgba[i * 4] = (c shr 16).toByte()
+                    rgba[i * 4 + 1] = (c shr 8).toByte()
+                    rgba[i * 4 + 2] = c.toByte()
+                    rgba[i * 4 + 3] = 0xFF.toByte()
+                }
+                val buf: ByteBuffer = ByteBuffer.wrap(rgba)
+                if (sw == texW && sh == texH) {
+                    GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, sw, sh,
+                        GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+                } else {
+                    GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA,
+                        sw, sh, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+                    texW = sw; texH = sh
+                }
+                // Full-screen quad; v flipped so the image is upright.
+                val verts = floatArrayOf(
+                    -1f, -1f, 0f, 1f,
+                    1f, -1f, 1f, 1f,
+                    -1f, 1f, 0f, 0f,
+                    1f, 1f, 1f, 0f)
+                val vb: FloatBuffer = ByteBuffer
+                    .allocateDirect(verts.size * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                vb.put(verts).position(0)
+                val posLoc = GLES20.glGetAttribLocation(program, "aPos")
+                val texLoc = GLES20.glGetAttribLocation(program, "aTex")
+                GLES20.glEnableVertexAttribArray(posLoc)
+                GLES20.glEnableVertexAttribArray(texLoc)
+                vb.position(0)
+                GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, vb)
+                vb.position(2)
+                GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, vb)
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uTex"), 0)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                GLES20.glDisableVertexAttribArray(posLoc)
+                GLES20.glDisableVertexAttribArray(texLoc)
+            }
+            EGLExt.eglPresentationTimeANDROID(display, eglSurface, ptsUs * 1000)
+            check(EGL14.eglSwapBuffers(display, eglSurface)) {
+                "eglSwapBuffers failed"
             }
         }
-        return out
+
+        fun release() {
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE,
+                    EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (eglSurface != EGL14.EGL_NO_SURFACE)
+                    EGL14.eglDestroySurface(display, eglSurface)
+                if (context != EGL14.EGL_NO_CONTEXT)
+                    EGL14.eglDestroyContext(display, context)
+                EGL14.eglTerminate(display)
+            }
+            display = EGL14.EGL_NO_DISPLAY
+            context = EGL14.EGL_NO_CONTEXT
+            eglSurface = EGL14.EGL_NO_SURFACE
+        }
     }
 
     /** Linear stereo s16 resampler. */
