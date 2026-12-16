@@ -273,7 +273,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.6.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.7.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
@@ -523,7 +523,9 @@ class MainActivity : Activity() {
         pause()
         val savedState = Native.serialize()
         val savedFrame = frame
-        val tmp = File(cacheDir, "export.mp4")
+        // filesDir, not cacheDir: the system may purge cache files under
+        // storage pressure, unlinking the file under the muxer (0 bytes).
+        val tmp = File(filesDir, "export.mp4")
         val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = movie.inputs.size; setPadding(48, 32, 48, 8)
         }
@@ -553,11 +555,23 @@ class MainActivity : Activity() {
                 snapshots[0]?.let { Native.unserialize(it) }
                 discardAudio()
                 ok = exporter.export()
-                if (ok) contentResolver.openOutputStream(uri)!!.use { out ->
-                    tmp.inputStream().use { it.copyTo(out) }
+                if (ok) {
+                    val expected = tmp.length()
+                    var copied = 0L
+                    // "wt" truncates an existing target file first.
+                    contentResolver.openOutputStream(uri, "wt")!!.use { out ->
+                        tmp.inputStream().use { copied = it.copyTo(out) }
+                        out.flush()
+                    }
+                    if (copied != expected || expected < 1024) {
+                        ok = false
+                        error = "copy to target failed ($copied of $expected bytes)"
+                    }
                 }
             } catch (e: Exception) { error = e.message }
-            tmp.delete()
+            // Only delete the rendered file after a verified copy; on
+            // failure keep it so a good render is never thrown away.
+            if (ok) tmp.delete()
             runOnUiThread {
                 dialog.dismiss()
                 if (savedState != null) Native.unserialize(savedState)

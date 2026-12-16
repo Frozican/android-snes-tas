@@ -15,6 +15,7 @@ import android.opengl.GLES20
 import android.os.Build
 import android.view.Surface
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -37,6 +38,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * resetting the core via [resetCore]. Failures report the codec name,
  * input mode, resolution and queued/received/written sample counts in
  * [lastError] so the error dialog is diagnosable from a screenshot.
+ *
+ * v0.7: a long export (12623 frames) wrote every sample yet the output
+ * file still measured 0 bytes right after muxer.stop(), so the attempt
+ * was declared failed, the (possibly fine) file deleted and the whole
+ * movie re-encoded with the software codec, failing identically. The
+ * muxer now writes through our own FileOutputStream fd, and the file
+ * size is only verified after muxer.release() + fd sync + close.
+ * The temp file also moved from cacheDir (purgeable by the system
+ * under storage pressure, which unlinks it under the muxer's fd) to
+ * filesDir in MainActivity.
  */
 class VideoExporter(
     private val movie: Movie,
@@ -58,6 +69,13 @@ class VideoExporter(
     fun export(): Boolean {
         val total = movie.inputs.size
         if (total == 0) { lastError = "movie has no frames"; return false }
+        val estBytes = total.toLong() * (2_500_000L + 128_000L) / FPS / 8 * 12 / 10
+        val free = outFile.parentFile?.usableSpace ?: Long.MAX_VALUE
+        if (free < estBytes + 10_000_000L) {
+            lastError = "not enough free space: need ~${estBytes / 1_000_000} MB, " +
+                "have ${free / 1_000_000} MB"
+            return false
+        }
         // Attempt 1: default encoder (usually hardware). Attempt 2: software.
         val attempts = mutableListOf<String?>(null)
         findSoftwareAvcEncoder()?.let { attempts.add(it) }
@@ -104,12 +122,14 @@ class VideoExporter(
         private var videoReceived = 0
         private var videoSamples = 0
         private var audioSamples = 0
+        private var bytesWritten = 0L
         private var error: String? = null
 
         fun diagnostic(): String =
             "codec=${codecName ?: requestedCodec ?: "default"} input=surface " +
                 "${OUT_W}x$OUT_H queued=$framesQueued received=$videoReceived " +
-                "written=$videoSamples audio=$audioSamples" +
+                "written=$videoSamples audio=$audioSamples " +
+                "bytes=$bytesWritten file=${outFile.length()}" +
                 (error?.let { " error=$it" } ?: "")
 
         fun run(total: Int): Boolean {
@@ -120,6 +140,8 @@ class VideoExporter(
             var muxer: MediaMuxer? = null
             var muxerStarted = false
             var muxerStopped = false
+            var outStream: FileOutputStream? = null
+            var success = false
             try {
                 val vFormat = MediaFormat.createVideoFormat(
                     MediaFormat.MIMETYPE_VIDEO_AVC, OUT_W, OUT_H).apply {
@@ -147,7 +169,9 @@ class VideoExporter(
                 aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
                 aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
 
-                muxer = MediaMuxer(outFile.absolutePath,
+                outFile.parentFile?.mkdirs()
+                outStream = FileOutputStream(outFile)
+                muxer = MediaMuxer(outStream.fd,
                     MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 var vTrack = -1; var aTrack = -1
                 // Samples produced before the muxer could start.
@@ -157,6 +181,7 @@ class VideoExporter(
                     pending.sortBy { it.third.presentationTimeUs }
                     for ((track, bytes, bi) in pending) {
                         muxer.writeSampleData(track, ByteBuffer.wrap(bytes), bi)
+                        bytesWritten += bi.size
                         if (track == vTrack) videoSamples++ else audioSamples++
                     }
                     pending.clear()
@@ -203,6 +228,7 @@ class VideoExporter(
                                             bytes, bi))
                                     } else {
                                         muxer.writeSampleData(track, buf, info)
+                                        bytesWritten += info.size
                                         if (isVideo) videoSamples++ else audioSamples++
                                     }
                                 }
@@ -292,11 +318,11 @@ class VideoExporter(
                     error = "muxer stop failed: ${e.message}"; return false
                 }
                 if (videoSamples == 0) { error = "no video samples written"; return false }
-                if (outFile.length() < 1024) {
-                    error = "output file too small (${outFile.length()} bytes)"
-                    return false
-                }
-                return !cancelled.get()
+                // Do NOT check the file size here: on the A56 a long export
+                // still measured 0 bytes right after muxer.stop() even
+                // though every sample was written. Validation happens
+                // after muxer.release() + fd sync + close below.
+                success = !cancelled.get()
             } catch (e: Exception) {
                 error = "${e.javaClass.simpleName}: ${e.message}"
                 return false
@@ -307,7 +333,18 @@ class VideoExporter(
                 runCatching { aCodec?.stop() }; runCatching { aCodec?.release() }
                 if (muxerStarted && !muxerStopped) runCatching { muxer?.stop() }
                 runCatching { muxer?.release() }
+                runCatching { outStream?.fd?.sync() }
+                runCatching { outStream?.close() }
             }
+            if (success) {
+                val len = outFile.length()
+                if (len < 1024) {
+                    error = "output file too small ($len bytes after muxer " +
+                        "release, $bytesWritten sample bytes written)"
+                    return false
+                }
+            }
+            return success
         }
     }
 
