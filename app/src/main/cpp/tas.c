@@ -159,6 +159,11 @@ JNIEXPORT jint JNICALL Java_de_frozican_snestas_Native_audioRate(JNIEnv*env,jobj
     int r=(int)(av.timing.sample_rate+0.5);
     return r>0?r:32040;
 }
+JNIEXPORT jdouble JNICALL Java_de_frozican_snestas_Native_fps(JNIEnv*env,jobject thiz){
+    if(!p_av_info) return 0;
+    struct av_info av; memset(&av,0,sizeof av); p_av_info(&av);
+    return av.timing.fps;
+}
 JNIEXPORT jshortArray JNICALL Java_de_frozican_snestas_Native_getAudio(JNIEnv*env,jobject thiz){
     jshortArray a=(*env)->NewShortArray(env,audio_len);
     if(audio_len>0){

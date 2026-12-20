@@ -11,6 +11,8 @@ object Native {
     external fun unserialize(data: ByteArray): Boolean
     external fun readRam(addr: Int, len: Int): ByteArray?
     external fun audioRate(): Int
+    /** Core timing fps (SNES NTSC ~60.0988), 0 if unknown. */
+    external fun fps(): Double
     /** Drains buffered stereo int16 samples from the core. */
     external fun getAudio(): ShortArray
     external fun lastError(): String

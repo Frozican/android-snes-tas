@@ -39,6 +39,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * input mode, resolution and queued/received/written sample counts in
  * [lastError] so the error dialog is diagnosable from a screenshot.
  *
+ * v0.11: A/V sync. Video PTS used exactly 60 fps while the SNES core
+ * runs at 60.0988 fps and produces audio on that clock, so audio drifted
+ * ahead of the picture by ~2.2 s over an 80k-frame movie ("Ton deutlich
+ * vor dem Bild"). Video PTS now uses the core's real fps, and audio PTS
+ * is derived from the cumulative sample count (per-frame integer
+ * truncation alone cost another ~58 ms over 80k frames).
+ *
  * v0.10: export hot path de-allocated. Frame upload is a bulk IntBuffer
  * copy into a reused direct buffer with the ARGB->RGBA swizzle done in
  * the fragment shader (no per-pixel Kotlin loop, no 229 KB ByteArray per
@@ -268,13 +275,22 @@ class VideoExporter(
                 vCodec.start(); aCodec.start()
                 gl = GlSurface(inputSurface)
                 val srcRate = Native.audioRate().takeIf { it > 0 } ?: 32040
-                var audioPtsUs = 0L
+                // Real core frame rate (SNES NTSC 60.0988...), NOT 60:
+                // audio is produced on this clock, so video PTS at 60
+                // made audio run ~2.2 s ahead over 80k frames.
+                val fps = Native.fps().takeIf { it in 30.0..120.0 }
+                    ?: 60.098811862
+                fun framePtsUs(f: Int) = (f * 1_000_000.0 / fps).toLong()
+                // Audio PTS from cumulative sample count: exact, no
+                // per-frame truncation drift.
+                var audioFramesTotal = 0L
+                fun audioPtsUs() = audioFramesTotal * 1_000_000L / AUDIO_RATE
                 val resampler = Resampler(srcRate, AUDIO_RATE)
                 // Batch ~10 frames of PCM before queueing to the AAC
                 // encoder: far fewer dequeue/queue round trips.
                 var audioBatch = ByteArray(32768)
                 var audioBatchLen = 0
-                var audioBatchPtsUs = 0L
+                var audioBatchStartFrame = 0L
                 fun flushAudio(): Boolean {
                     var off = 0
                     while (off < audioBatchLen) {
@@ -284,7 +300,8 @@ class VideoExporter(
                         val chunk = minOf(buf.capacity(), audioBatchLen - off)
                         buf.clear(); buf.put(audioBatch, off, chunk)
                         aCodec.queueInputBuffer(aIdx, 0, chunk,
-                            audioBatchPtsUs + off / 4 * 1_000_000L / AUDIO_RATE, 0)
+                            (audioBatchStartFrame + off / 4) *
+                                1_000_000L / AUDIO_RATE, 0)
                         off += chunk
                     }
                     audioBatchLen = 0
@@ -297,11 +314,11 @@ class VideoExporter(
                     val infoArr = Native.frameInfo()
                     val sw = infoArr[0]; val sh = infoArr[1]
                     val pixels = Native.getFrame()
-                    gl.drawFrame(pixels, sw, sh, f * 1_000_000L / FPS)
+                    gl.drawFrame(pixels, sw, sh, framePtsUs(f))
                     framesQueued++
                     val pcmLen = resampler.process(Native.getAudio())
                     if (pcmLen > 0) {
-                        if (audioBatchLen == 0) audioBatchPtsUs = audioPtsUs
+                        if (audioBatchLen == 0) audioBatchStartFrame = audioFramesTotal
                         if (audioBatchLen + pcmLen > audioBatch.size) {
                             audioBatch = audioBatch.copyOf(
                                 maxOf(audioBatch.size * 2, audioBatchLen + pcmLen))
@@ -309,7 +326,7 @@ class VideoExporter(
                         System.arraycopy(resampler.out, 0, audioBatch,
                             audioBatchLen, pcmLen)
                         audioBatchLen += pcmLen
-                        audioPtsUs += pcmLen / 4 * 1_000_000L / AUDIO_RATE
+                        audioFramesTotal += pcmLen / 4
                     }
                     if (f % 10 == 9 || audioBatchLen >= 16384) {
                         if (!flushAudio()) {
@@ -338,7 +355,7 @@ class VideoExporter(
                 vCodec.signalEndOfInputStream()
                 val aEos = dequeueAudioInput()
                 if (aEos < 0) { error = "audio EOS input timeout"; return false }
-                aCodec.queueInputBuffer(aEos, 0, 0, audioPtsUs,
+                aCodec.queueInputBuffer(aEos, 0, 0, audioPtsUs(),
                     MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                 var vDone = false; var aDone = false
                 val deadline = System.currentTimeMillis() + 15_000
