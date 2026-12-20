@@ -39,6 +39,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * input mode, resolution and queued/received/written sample counts in
  * [lastError] so the error dialog is diagnosable from a screenshot.
  *
+ * v0.12: A/V rendered together. Audio still ran ahead on device after
+ * the fps fix, so encoder-returned PTS are no longer trusted at all:
+ * video/audio are queued per core frame on one timeline, drained every
+ * frame into a common PTS-sorted pending queue and muxed interleaved
+ * up to a watermark, with PTS normalized by sample sequence
+ * (video n/coreFps, audio k*1024/44100, both starting at 0).
+ * B-frames/latency disabled where the platform supports it.
+ *
  * v0.11: A/V sync. Video PTS used exactly 60 fps while the SNES core
  * runs at 60.0988 fps and produces audio on that clock, so audio drifted
  * ahead of the picture by ~2.2 s over an 80k-frame movie ("Ton deutlich
@@ -139,11 +147,16 @@ class VideoExporter(
         private var audioSamples = 0
         private var bytesWritten = 0L
         private var error: String? = null
+        private var firstVideoPts = -1L; private var lastVideoPts = -1L
+        private var firstAudioPts = -1L; private var lastAudioPts = -1L
+        private var audioQueued = 0
 
         fun diagnostic(): String =
             "codec=${codecName ?: requestedCodec ?: "default"} input=surface " +
                 "${OUT_W}x$OUT_H queued=$framesQueued received=$videoReceived " +
-                "written=$videoSamples audio=$audioSamples " +
+                "written=$videoSamples audio=$audioSamples audioQueued=$audioQueued " +
+                "vPts=$firstVideoPts..$lastVideoPts aPts=$firstAudioPts..$lastAudioPts " +
+                "driftMs=${if (lastVideoPts>=0 && lastAudioPts>=0) (lastAudioPts-lastVideoPts)/1000 else 0} " +
                 "bytes=$bytesWritten file=${outFile.length()}" +
                 (error?.let { " error=$it" } ?: "")
 
@@ -167,6 +180,10 @@ class VideoExporter(
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                     // Realtime priority: encoder should not throttle us.
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    if (Build.VERSION.SDK_INT >= 29)
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    if (Build.VERSION.SDK_INT >= 30)
+                        setInteger(MediaFormat.KEY_LATENCY, 0)
                 }
                 vCodec = if (requestedCodec != null)
                     MediaCodec.createByCodecName(requestedCodec)
@@ -192,17 +209,27 @@ class VideoExporter(
                 muxer = MediaMuxer(outStream.fd,
                     MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 var vTrack = -1; var aTrack = -1
+                val fps = Native.fps().takeIf { it in 30.0..120.0 } ?: 60.098811862
+                fun framePtsUs(f: Int) = (f * 1_000_000.0 / fps).toLong()
+                var videoSeq = 0L; var audioSeq = 0L
                 // Samples produced before the muxer could start.
                 val pending = mutableListOf<Triple<Int, ByteArray, MediaCodec.BufferInfo>>()
-                fun flushPending() {
+                fun flushPending(final: Boolean = false) {
                     if (!muxerStarted) return
+                    // Watermark: never mux a track far ahead of the other.
+                    val watermark = if (final) Long.MAX_VALUE else
+                        minOf(lastVideoPts, lastAudioPts) - 500_000L
+                    if (!final && (lastVideoPts < 0 || lastAudioPts < 0)) return
                     pending.sortBy { it.third.presentationTimeUs }
-                    for ((track, bytes, bi) in pending) {
+                    val it = pending.iterator()
+                    while (it.hasNext()) {
+                        val (track, bytes, bi) = it.next()
+                        if (track < 0 || bi.presentationTimeUs > watermark) continue
                         muxer.writeSampleData(track, ByteBuffer.wrap(bytes), bi)
                         bytesWritten += bi.size
                         if (track == vTrack) videoSamples++ else audioSamples++
+                        it.remove()
                     }
-                    pending.clear()
                 }
                 fun maybeStart() {
                     if (!muxerStarted && vTrack >= 0 && aTrack >= 0) {
@@ -237,19 +264,25 @@ class VideoExporter(
                                     buf.position(info.offset)
                                     buf.limit(info.offset + info.size)
                                     val track = if (isVideo) vTrack else aTrack
-                                    if (track < 0 || !muxerStarted) {
-                                        val bytes = ByteArray(info.size); buf.get(bytes)
-                                        val bi = MediaCodec.BufferInfo().apply {
-                                            set(0, info.size, info.presentationTimeUs, info.flags)
-                                        }
-                                        pending.add(Triple(
-                                            if (track >= 0) track else if (isVideo) -2 else -3,
-                                            bytes, bi))
+                                    // Normalize PTS by sequence; encoder PTS
+                                    // (pipeline/B-frame/BufferQueue-0) untrusted.
+                                    val pts = if (isVideo)
+                                        (videoSeq++ * 1_000_000.0 / fps).toLong()
+                                    else audioSeq++ * 1024L * 1_000_000L / AUDIO_RATE
+                                    if (isVideo) {
+                                        if (firstVideoPts < 0) firstVideoPts = pts
+                                        lastVideoPts = pts
                                     } else {
-                                        muxer.writeSampleData(track, buf, info)
-                                        bytesWritten += info.size
-                                        if (isVideo) videoSamples++ else audioSamples++
+                                        if (firstAudioPts < 0) firstAudioPts = pts
+                                        lastAudioPts = pts
                                     }
+                                    val bytes = ByteArray(info.size); buf.get(bytes)
+                                    val bi = MediaCodec.BufferInfo().apply {
+                                        set(0, info.size, pts, info.flags)
+                                    }
+                                    pending.add(Triple(
+                                        if (track >= 0) track else if (isVideo) -2 else -3,
+                                        bytes, bi))
                                 }
                                 val eos = info.flags and
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
@@ -278,9 +311,6 @@ class VideoExporter(
                 // Real core frame rate (SNES NTSC 60.0988...), NOT 60:
                 // audio is produced on this clock, so video PTS at 60
                 // made audio run ~2.2 s ahead over 80k frames.
-                val fps = Native.fps().takeIf { it in 30.0..120.0 }
-                    ?: 60.098811862
-                fun framePtsUs(f: Int) = (f * 1_000_000.0 / fps).toLong()
                 // Audio PTS from cumulative sample count: exact, no
                 // per-frame truncation drift.
                 var audioFramesTotal = 0L
@@ -299,6 +329,7 @@ class VideoExporter(
                         val buf = aCodec.getInputBuffer(aIdx)!!
                         val chunk = minOf(buf.capacity(), audioBatchLen - off)
                         buf.clear(); buf.put(audioBatch, off, chunk)
+                        audioQueued++
                         aCodec.queueInputBuffer(aIdx, 0, chunk,
                             (audioBatchStartFrame + off / 4) *
                                 1_000_000L / AUDIO_RATE, 0)
@@ -314,7 +345,7 @@ class VideoExporter(
                     val infoArr = Native.frameInfo()
                     val sw = infoArr[0]; val sh = infoArr[1]
                     val pixels = Native.getFrame()
-                    gl.drawFrame(pixels, sw, sh, framePtsUs(f))
+                    gl.drawFrame(pixels, sw, sh, framePtsUs(f) + 1_000_000L) // offset!=0, normalized at mux
                     framesQueued++
                     val pcmLen = resampler.process(Native.getAudio())
                     if (pcmLen > 0) {
@@ -328,7 +359,7 @@ class VideoExporter(
                         audioBatchLen += pcmLen
                         audioFramesTotal += pcmLen / 4
                     }
-                    if (f % 10 == 9 || audioBatchLen >= 16384) {
+                    if (audioBatchLen > 0) { // same-frame A/V queueing
                         if (!flushAudio()) {
                             error = "audio encoder input timeout at frame $f"
                             return false
@@ -336,10 +367,8 @@ class VideoExporter(
                     }
                     // Drain periodically; eglSwapBuffers backpressure
                     // bounds how far ahead of the encoder we can run.
-                    if (f % 8 == 7) {
-                        drain(vCodec, true, 0); drain(aCodec, false, 0)
-                        flushPending()
-                    }
+                    drain(vCodec, true, 0); drain(aCodec, false, 0)
+                    flushPending()
                     val nowMs = System.currentTimeMillis()
                     if (nowMs - lastProgressMs >= 250 || f == total - 1) {
                         lastProgressMs = nowMs
@@ -368,7 +397,7 @@ class VideoExporter(
                     error = "encoder EOS timeout (video=$vDone audio=$aDone)"
                     return false
                 }
-                flushPending()
+                flushPending(final = true)
                 if (!muxerStarted) {
                     error = "muxer never started (vTrack=$vTrack aTrack=$aTrack)"
                     return false
