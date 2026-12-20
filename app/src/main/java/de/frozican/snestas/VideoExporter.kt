@@ -39,6 +39,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * input mode, resolution and queued/received/written sample counts in
  * [lastError] so the error dialog is diagnosable from a screenshot.
  *
+ * v0.10: export hot path de-allocated. Frame upload is a bulk IntBuffer
+ * copy into a reused direct buffer with the ARGB->RGBA swizzle done in
+ * the fragment shader (no per-pixel Kotlin loop, no 229 KB ByteArray per
+ * frame), GL locations/vertex buffer are cached, audio is resampled into
+ * a reused buffer and queued in ~10-frame batches, codec output is
+ * drained every 8 frames and progress reported ~4x/s. Estimated
+ * 1.5-3x faster; the hardware encoder remains the ceiling.
+ *
  * v0.7: a long export (12623 frames) wrote every sample yet the output
  * file still measured 0 bytes right after muxer.stop(), so the attempt
  * was declared failed, the (possibly fine) file deleted and the whole
@@ -150,6 +158,8 @@ class VideoExporter(
                     setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
                     setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    // Realtime priority: encoder should not throttle us.
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
                 vCodec = if (requestedCodec != null)
                     MediaCodec.createByCodecName(requestedCodec)
@@ -165,6 +175,7 @@ class VideoExporter(
                         MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                     setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
                     setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
                 aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
                 aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -191,9 +202,10 @@ class VideoExporter(
                         muxer.start(); muxerStarted = true; flushPending()
                     }
                 }
+                val drainInfo = MediaCodec.BufferInfo()
                 /** Drain available output. True once the EOS sample was seen. */
                 fun drain(codec: MediaCodec, isVideo: Boolean, timeoutUs: Long): Boolean {
-                    val info = MediaCodec.BufferInfo()
+                    val info = drainInfo
                     while (true) {
                         val idx = codec.dequeueOutputBuffer(info, timeoutUs)
                         when {
@@ -258,6 +270,27 @@ class VideoExporter(
                 val srcRate = Native.audioRate().takeIf { it > 0 } ?: 32040
                 var audioPtsUs = 0L
                 val resampler = Resampler(srcRate, AUDIO_RATE)
+                // Batch ~10 frames of PCM before queueing to the AAC
+                // encoder: far fewer dequeue/queue round trips.
+                var audioBatch = ByteArray(32768)
+                var audioBatchLen = 0
+                var audioBatchPtsUs = 0L
+                fun flushAudio(): Boolean {
+                    var off = 0
+                    while (off < audioBatchLen) {
+                        val aIdx = dequeueAudioInput()
+                        if (aIdx < 0) return false
+                        val buf = aCodec.getInputBuffer(aIdx)!!
+                        val chunk = minOf(buf.capacity(), audioBatchLen - off)
+                        buf.clear(); buf.put(audioBatch, off, chunk)
+                        aCodec.queueInputBuffer(aIdx, 0, chunk,
+                            audioBatchPtsUs + off / 4 * 1_000_000L / AUDIO_RATE, 0)
+                        off += chunk
+                    }
+                    audioBatchLen = 0
+                    return true
+                }
+                var lastProgressMs = 0L
                 for (f in 0 until total) {
                     if (cancelled.get()) { error = "cancelled"; return false }
                     Native.runFrame(movie.get(f))
@@ -266,26 +299,41 @@ class VideoExporter(
                     val pixels = Native.getFrame()
                     gl.drawFrame(pixels, sw, sh, f * 1_000_000L / FPS)
                     framesQueued++
-                    // Queue audio (resampled to 44.1 kHz), retrying, never dropping.
-                    val pcm = resampler.process(Native.getAudio())
-                    var off = 0
-                    while (off < pcm.size) {
-                        val aIdx = dequeueAudioInput()
-                        if (aIdx < 0) {
+                    val pcmLen = resampler.process(Native.getAudio())
+                    if (pcmLen > 0) {
+                        if (audioBatchLen == 0) audioBatchPtsUs = audioPtsUs
+                        if (audioBatchLen + pcmLen > audioBatch.size) {
+                            audioBatch = audioBatch.copyOf(
+                                maxOf(audioBatch.size * 2, audioBatchLen + pcmLen))
+                        }
+                        System.arraycopy(resampler.out, 0, audioBatch,
+                            audioBatchLen, pcmLen)
+                        audioBatchLen += pcmLen
+                        audioPtsUs += pcmLen / 4 * 1_000_000L / AUDIO_RATE
+                    }
+                    if (f % 10 == 9 || audioBatchLen >= 16384) {
+                        if (!flushAudio()) {
                             error = "audio encoder input timeout at frame $f"
                             return false
                         }
-                        val buf = aCodec.getInputBuffer(aIdx)!!
-                        val chunk = minOf(buf.capacity(), pcm.size - off)
-                        buf.clear(); buf.put(pcm, off, chunk)
-                        aCodec.queueInputBuffer(aIdx, 0, chunk, audioPtsUs, 0)
-                        audioPtsUs += chunk / 4 * 1_000_000L / AUDIO_RATE
-                        off += chunk
                     }
-                    drain(vCodec, true, 0); drain(aCodec, false, 0)
-                    flushPending()
-                    if (f % 30 == 0 || f == total - 1) onProgress(f + 1, total)
+                    // Drain periodically; eglSwapBuffers backpressure
+                    // bounds how far ahead of the encoder we can run.
+                    if (f % 8 == 7) {
+                        drain(vCodec, true, 0); drain(aCodec, false, 0)
+                        flushPending()
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastProgressMs >= 250 || f == total - 1) {
+                        lastProgressMs = nowMs
+                        onProgress(f + 1, total)
+                    }
                 }
+                if (!flushAudio()) {
+                    error = "audio encoder input timeout at end"; return false
+                }
+                drain(vCodec, true, 0); drain(aCodec, false, 0)
+                flushPending()
                 // End of stream: surface signal for video, EOS buffer for audio.
                 vCodec.signalEndOfInputStream()
                 val aEos = dequeueAudioInput()
@@ -361,6 +409,20 @@ class VideoExporter(
         private var texture = 0
         private var texW = 0
         private var texH = 0
+        private var posLoc = 0
+        private var texLoc = 0
+        private var texUniformLoc = 0
+        private var pixelBuf: ByteBuffer? = null
+        private val vertexBuf: FloatBuffer = ByteBuffer
+            .allocateDirect(16 * 4).order(ByteOrder.nativeOrder())
+            .asFloatBuffer().apply {
+                put(floatArrayOf(
+                    -1f, -1f, 0f, 1f,
+                    1f, -1f, 1f, 1f,
+                    -1f, 1f, 0f, 0f,
+                    1f, 1f, 1f, 0f))
+                position(0)
+            }
 
         init {
             display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -394,6 +456,9 @@ class VideoExporter(
                 "eglMakeCurrent failed"
             }
             program = buildProgram()
+            posLoc = GLES20.glGetAttribLocation(program, "aPos")
+            texLoc = GLES20.glGetAttribLocation(program, "aTex")
+            texUniformLoc = GLES20.glGetUniformLocation(program, "uTex")
             val textures = IntArray(1)
             GLES20.glGenTextures(1, textures, 0)
             texture = textures[0]
@@ -431,7 +496,10 @@ class VideoExporter(
                 varying vec2 vTex;
                 uniform sampler2D uTex;
                 void main() {
-                    gl_FragColor = texture2D(uTex, vTex);
+                    // Uploaded ints are XRGB8888; on little-endian the
+                    // bytes arrive as B,G,R,X, so swizzle here instead
+                    // of converting every pixel on the CPU.
+                    gl_FragColor = vec4(texture2D(uTex, vTex).bgr, 1.0);
                 }
             """.trimIndent()
             val p = GLES20.glCreateProgram()
@@ -454,16 +522,18 @@ class VideoExporter(
                 GLES20.glUseProgram(program)
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture)
-                // ARGB ints -> RGBA bytes for GL upload.
-                val rgba = ByteArray(sw * sh * 4)
-                for (i in 0 until sw * sh) {
-                    val c = pixels[i]
-                    rgba[i * 4] = (c shr 16).toByte()
-                    rgba[i * 4 + 1] = (c shr 8).toByte()
-                    rgba[i * 4 + 2] = c.toByte()
-                    rgba[i * 4 + 3] = 0xFF.toByte()
+                // Bulk-copy XRGB ints into a reused direct buffer;
+                // the shader swizzles BGR->RGB. No per-frame alloc.
+                val need = sw * sh * 4
+                var buf = pixelBuf
+                if (buf == null || buf.capacity() < need) {
+                    buf = ByteBuffer.allocateDirect(need)
+                        .order(ByteOrder.nativeOrder())
+                    pixelBuf = buf
                 }
-                val buf: ByteBuffer = ByteBuffer.wrap(rgba)
+                buf!!.clear()
+                buf.asIntBuffer().put(pixels, 0, sw * sh)
+                buf.position(0); buf.limit(need)
                 if (sw == texW && sh == texH) {
                     GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, sw, sh,
                         GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
@@ -472,25 +542,13 @@ class VideoExporter(
                         sw, sh, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
                     texW = sw; texH = sh
                 }
-                // Full-screen quad; v flipped so the image is upright.
-                val verts = floatArrayOf(
-                    -1f, -1f, 0f, 1f,
-                    1f, -1f, 1f, 1f,
-                    -1f, 1f, 0f, 0f,
-                    1f, 1f, 1f, 0f)
-                val vb: FloatBuffer = ByteBuffer
-                    .allocateDirect(verts.size * 4)
-                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
-                vb.put(verts).position(0)
-                val posLoc = GLES20.glGetAttribLocation(program, "aPos")
-                val texLoc = GLES20.glGetAttribLocation(program, "aTex")
                 GLES20.glEnableVertexAttribArray(posLoc)
                 GLES20.glEnableVertexAttribArray(texLoc)
-                vb.position(0)
-                GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, vb)
-                vb.position(2)
-                GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, vb)
-                GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uTex"), 0)
+                vertexBuf.position(0)
+                GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuf)
+                vertexBuf.position(2)
+                GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuf)
+                GLES20.glUniform1i(texUniformLoc, 0)
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
                 GLES20.glDisableVertexAttribArray(posLoc)
                 GLES20.glDisableVertexAttribArray(texLoc)
@@ -517,26 +575,31 @@ class VideoExporter(
         }
     }
 
-    /** Linear stereo s16 resampler. */
+    /** Linear stereo s16 resampler writing into a reused buffer. */
     private class Resampler(private val srcRate: Int, private val dstRate: Int) {
         private var pos = 0.0
         private var prevL = 0; private var prevR = 0; private var havePrev = false
-        fun process(input: ShortArray): ByteArray {
-            if (input.isEmpty()) return ByteArray(0)
+        var out = ByteArray(8192)
+            private set
+        /** Returns number of valid bytes in [out]. */
+        fun process(input: ShortArray): Int {
+            if (input.isEmpty()) return 0
             val frames = input.size / 2
             val outFrames = ((frames - pos) * dstRate / srcRate).toInt().coerceAtLeast(0)
-            val out = ByteArray(outFrames * 4)
+            if (out.size < outFrames * 4)
+                out = ByteArray(maxOf(out.size * 2, outFrames * 4))
             var o = 0
             while (o < outFrames) {
                 val i = pos.toInt()
                 val frac = pos - i
-                fun sample(ch: Int): Int {
-                    val a = if (i - 1 < 0) (if (havePrev) (if (ch == 0) prevL else prevR) else input[ch].toInt())
-                            else input[(i - 1) * 2 + ch].toInt()
-                    val b = if (i < frames) input[i * 2 + ch].toInt() else a
-                    return (a + (b - a) * (frac + 1) / 2).toInt().coerceIn(-32768, 32767)
-                }
-                val l = sample(0); val r = sample(1)
+                val aL = if (i - 1 < 0) (if (havePrev) prevL else input[0].toInt())
+                         else input[(i - 1) * 2].toInt()
+                val bL = if (i < frames) input[i * 2].toInt() else aL
+                val aR = if (i - 1 < 0) (if (havePrev) prevR else input[1].toInt())
+                         else input[(i - 1) * 2 + 1].toInt()
+                val bR = if (i < frames) input[i * 2 + 1].toInt() else aR
+                val l = (aL + (bL - aL) * (frac + 1) / 2).toInt().coerceIn(-32768, 32767)
+                val r = (aR + (bR - aR) * (frac + 1) / 2).toInt().coerceIn(-32768, 32767)
                 out[o * 4] = (l and 0xFF).toByte(); out[o * 4 + 1] = (l shr 8 and 0xFF).toByte()
                 out[o * 4 + 2] = (r and 0xFF).toByte(); out[o * 4 + 3] = (r shr 8 and 0xFF).toByte()
                 pos += srcRate.toDouble() / dstRate
@@ -547,7 +610,7 @@ class VideoExporter(
                 prevL = input[(frames - 1) * 2].toInt(); prevR = input[(frames - 1) * 2 + 1].toInt()
                 havePrev = true
             }
-            return out
+            return outFrames * 4
         }
     }
 }
