@@ -61,6 +61,8 @@ class MainActivity : Activity() {
     private var lastTick = 0L
     private var lastRefreshAt = 0L
     private var lastPersistedFrame = -1
+    private var seeking = false
+    private var seekTarget = 0
 
     private lateinit var game: GameView
     private lateinit var piano: PianoRollView
@@ -189,12 +191,15 @@ class MainActivity : Activity() {
         val savedFrame = prefs.getInt("frame", 0)
         val savedRom = prefs.getString("frameRom", null)
         val savedLen = prefs.getInt("frameMovieLen", -1)
+        updateLabels(); refresh()
+        // Restore last session AFTER the UI is on screen. Never seek
+        // synchronously in onCreate: replaying ~80k frames on the UI
+        // thread froze the app on the start screen (v0.8 bug).
         if (romLoaded && savedFrame > 0 && savedRom == movie.romName &&
             savedLen == movie.inputs.size) {
-            seekTo(minOf(savedFrame, movie.inputs.size))
-            lastPersistedFrame = frame
+            val target = minOf(savedFrame, movie.inputs.size)
+            handler.post { restoreSession(target) }
         }
-        updateLabels(); refresh()
     }
 
     private fun row(vararg views: View) = LinearLayout(this).apply {
@@ -305,7 +310,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.8.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.9.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
@@ -427,11 +432,15 @@ class MainActivity : Activity() {
         Native.runFrame(input)
         frame++
         persistFrame()
+        // Refresh the saved session state occasionally so a kill during
+        // play still restores near-instantly (not every frame: serialize
+        // + 0.8 MB write is too expensive for that).
+        if (frame % 6000 == 0) persistFrame(force = true)
     }
     // Persist the current frame so the next session resumes here.
     // Throttled to every 120 frames during play; forced on pause.
     private fun persistFrame(force: Boolean = false) {
-        if (!romLoaded) return
+        if (!romLoaded || seeking) return
         if (!force && (frame % 120 != 0 || frame == lastPersistedFrame)) return
         lastPersistedFrame = frame
         getSharedPreferences("settings", MODE_PRIVATE).edit()
@@ -439,25 +448,100 @@ class MainActivity : Activity() {
             .putString("frameRom", movie.romName)
             .putInt("frameMovieLen", movie.inputs.size)
             .apply()
+        // On pause/close also store the full core state, so the next
+        // start restores instantly instead of replaying the whole movie.
+        if (force) runCatching {
+            Native.serialize()?.let { state ->
+                File(filesDir, "session.state").writeBytes(state)
+                File(filesDir, "session.meta").writeText(
+                    "$frame\n${movie.romName}\n${movie.inputs.size}")
+            }
+        }
     }
     private fun clearSavedFrame() {
         lastPersistedFrame = -1
         getSharedPreferences("settings", MODE_PRIVATE).edit()
             .remove("frame").remove("frameRom").remove("frameMovieLen").apply()
+        runCatching { File(filesDir, "session.state").delete() }
+        runCatching { File(filesDir, "session.meta").delete() }
     }
-    private fun seekTo(target: Int) {
-        if (!romLoaded) return
-        val base = snapshots.keys.lastOrNull { it <= target } ?: 0
-        snapshots[base]?.let { Native.unserialize(it) }
-        frame = base
-        while (frame < target) {
-            if (frame % 120 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
-            Native.runFrame(movie.get(frame)); frame++
+    // Instant restore from the saved core state if it matches; otherwise
+    // fall back to a chunked async seek (UI stays responsive).
+    private fun restoreSession(target: Int) {
+        val meta = runCatching { File(filesDir, "session.meta").readLines() }.getOrNull()
+        val stateFile = File(filesDir, "session.state")
+        val stateFrame = meta?.getOrNull(0)?.toIntOrNull() ?: -1
+        if (meta != null && stateFile.exists() && stateFrame in 0..target &&
+            meta.getOrNull(1) == movie.romName &&
+            meta.getOrNull(2)?.toIntOrNull() == movie.inputs.size) {
+            val ok = runCatching {
+                Native.unserialize(stateFile.readBytes()); true
+            }.getOrDefault(false)
+            if (ok) {
+                frame = stateFrame
+                snapshots.keys.removeAll { it > frame }
+                snapshotAt(frame)
+                discardAudio(); flushAudio(); refresh()
+                if (frame < target) seekTo(target) else lastPersistedFrame = frame
+                return
+            }
         }
-        discardAudio(); flushAudio()
-        refresh()
+        seekTo(target)
+    }
+    private fun seekTo(targetIn: Int) {
+        if (!romLoaded || seeking) return
+        val target = targetIn.coerceIn(0, movie.inputs.size)
+        // Only rewind via snapshot when going backwards or far forwards;
+        // small forward seeks just run from the current state.
+        if (target < frame || target - frame > 600) {
+            val base = snapshots.keys.lastOrNull { it <= target } ?: 0
+            if (base < frame || target < frame) {
+                snapshots[base]?.let { Native.unserialize(it) }
+                frame = base
+            }
+        }
+        if (target - frame <= 600) {
+            while (frame < target) { Native.runFrame(movie.get(frame)); frame++ }
+            discardAudio(); flushAudio(); refresh(); return
+        }
+        // Long seek: chunked on the main handler with a time budget,
+        // progress in the info line, Play button cancels. No snapshot
+        // every 120 frames (serialize is expensive); every 6000 only.
+        seeking = true; seekTarget = target; playing = false
+        playBtn.text = L.t("✕ Abbrechen", "✕ Cancel")
+        val chunk = object : Runnable {
+            override fun run() {
+                if (!seeking) return
+                val deadline = System.nanoTime() + 12_000_000L
+                while (frame < seekTarget && System.nanoTime() < deadline) {
+                    if (frame % 6000 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
+                    Native.runFrame(movie.get(frame)); frame++
+                }
+                discardAudio()
+                if (frame >= seekTarget) {
+                    seeking = false
+                    snapshotAt(frame)
+                    lastPersistedFrame = frame
+                    updateLabels(); flushAudio(); refresh()
+                } else {
+                    info.text = L.t("Wiederherstellen… Frame $frame / $seekTarget (✕ = Abbrechen)",
+                        "Restoring… frame $frame / $seekTarget (✕ = cancel)")
+                    piano.currentFrame = frame; piano.invalidate()
+                    handler.postDelayed(this, 1)
+                }
+            }
+        }
+        handler.post(chunk)
+    }
+    private fun cancelSeek() {
+        if (!seeking) return
+        seeking = false
+        snapshotAt(frame)
+        updateLabels(); discardAudio(); flushAudio(); refresh()
+        persistFrame(force = true)
     }
     private fun togglePlay() {
+        if (seeking) { cancelSeek(); return }
         if (!romLoaded) { toast(L.t("Erst ROM laden", "Load a ROM first")); return }
         if (!playing && recordMode && frame < movie.inputs.size) {
             // Protect existing inputs: Play over already-recorded frames is
@@ -476,7 +560,10 @@ class MainActivity : Activity() {
         flushAudio()
     }
     override fun onPause() { super.onPause(); pause() }
-    override fun onDestroy() { audioTrack?.release(); audioTrack = null; super.onDestroy() }
+    override fun onDestroy() {
+        seeking = false; handler.removeCallbacksAndMessages(null)
+        audioTrack?.release(); audioTrack = null; super.onDestroy()
+    }
 
     private fun refresh() {
         if (romLoaded) {
