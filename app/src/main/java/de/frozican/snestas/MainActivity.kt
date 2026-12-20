@@ -53,12 +53,14 @@ class MainActivity : Activity() {
     private var frame = 0
     private var liveButtons = 0
     private var speedIdx = 2
-    private val speeds = doubleArrayOf(0.25, 0.5, 1.0, 2.0, 4.0)
+    private val speeds = doubleArrayOf(0.25, 0.5, 1.0, 2.0, 4.0, 10.0)
     private var slot = 1
     private val snapshots = sortedMapOf<Int, ByteArray>() // frame -> state BEFORE that frame
     private val handler = Handler(Looper.getMainLooper())
     private var accumulator = 0.0
     private var lastTick = 0L
+    private var lastRefreshAt = 0L
+    private var lastPersistedFrame = -1
 
     private lateinit var game: GameView
     private lateinit var piano: PianoRollView
@@ -82,8 +84,28 @@ class MainActivity : Activity() {
             lastTick = now
             var n = accumulator.toInt(); accumulator -= n
             if (n > 240) n = 240
-            repeat(n) { stepFrame() }
-            if (n > 0) { pumpAudio(); refresh() }
+            var stepped = 0
+            while (stepped < n) {
+                // PLAYBACK stops at the end of the movie instead of
+                // running empty frames forever (REC keeps going).
+                if (!recordMode && frame >= movie.inputs.size) break
+                stepFrame(); stepped++
+            }
+            val atEnd = !recordMode && frame >= movie.inputs.size
+            if (stepped > 0) {
+                // At >4x the audio backlog would only grow; discard it.
+                if (speeds[speedIdx] > 4.0) discardAudio() else pumpAudio()
+                // Throttle redraws to ~30 fps at high speed; the final
+                // frame at movie end is always shown.
+                val nowMs = System.currentTimeMillis()
+                if (atEnd || speeds[speedIdx] <= 4.0 || nowMs - lastRefreshAt >= 33) {
+                    lastRefreshAt = nowMs; refresh()
+                }
+            }
+            if (atEnd) {
+                playing = false; updateLabels(); autosave(); persistFrame(force = true)
+                return
+            }
             handler.postDelayed(this, 8)
         }
     }
@@ -159,9 +181,19 @@ class MainActivity : Activity() {
         val romFile = File(filesDir, "rom.sfc")
         val movieFile = File(filesDir, "autosave.json")
         if (movieFile.exists()) runCatching { movie.loadJson(movieFile.readText()) }
-        if (romFile.exists()) loadRom(romFile, movie.romName.ifEmpty { "rom.sfc" })
+        if (romFile.exists()) loadRom(romFile, movie.romName.ifEmpty { "rom.sfc" }, clearSaved = false)
+        // Restore the frame from the last session, but only for the same
+        // ROM + movie (identity = ROM name + movie length); on mismatch
+        // start at frame 0. The saved frame is kept, not deleted, so a
+        // crash/restart lands on the same frame again.
         val savedFrame = prefs.getInt("frame", 0)
-        if (romLoaded && savedFrame > 0) { seekTo(savedFrame); prefs.edit().remove("frame").apply() }
+        val savedRom = prefs.getString("frameRom", null)
+        val savedLen = prefs.getInt("frameMovieLen", -1)
+        if (romLoaded && savedFrame > 0 && savedRom == movie.romName &&
+            savedLen == movie.inputs.size) {
+            seekTo(minOf(savedFrame, movie.inputs.size))
+            lastPersistedFrame = frame
+        }
         updateLabels(); refresh()
     }
 
@@ -240,7 +272,7 @@ class MainActivity : Activity() {
             .also { slotBtn = it })
         panel.addView(menuItem(L.t("💾 Savestate speichern", "💾 Save savestate")) { saveSlot() })
         panel.addView(menuItem(L.t("📥 Savestate laden", "📥 Load savestate")) { loadSlot() })
-        panel.addView(menuItem(L.t("↺ Reset (Frame 0)", "↺ Reset (frame 0)")) { pause(); seekTo(0) })
+        panel.addView(menuItem(L.t("↺ Reset (Frame 0)", "↺ Reset (frame 0)")) { pause(); seekTo(0); clearSavedFrame() })
         panel.addView(menuHeader(L.t("EINSTELLUNGEN", "SETTINGS")))
         panel.addView(menuItem(L.t("Geschwindigkeit: 1×", "Speed: 1×")) {
             speedIdx = (speedIdx + 1) % speeds.size; updateLabels()
@@ -260,7 +292,7 @@ class MainActivity : Activity() {
             .also { ramItem = it })
         panel.addView(menuItem(L.t("🌐 Sprache: Deutsch", "🌐 Language: English")) {
             L.lang = if (L.isEn) "de" else "en"
-            prefs.edit().putString("lang", L.lang).putInt("frame", frame).apply()
+            prefs.edit().putString("lang", L.lang).apply(); persistFrame(force = true)
             autosave(); recreate() })
         panel.addView(menuItem(L.t("Piano Roll Zoom +", "Piano roll zoom +")) { piano.zoom(1.3f) })
         panel.addView(menuItem(L.t("Piano Roll Zoom −", "Piano roll zoom −")) { piano.zoom(1 / 1.3f) })
@@ -273,7 +305,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.7.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.8.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
@@ -367,11 +399,12 @@ class MainActivity : Activity() {
         val dir = applicationInfo.nativeLibraryDir
         return "$dir/libcore_snes9x.so"
     }
-    private fun loadRom(file: File, name: String) {
+    private fun loadRom(file: File, name: String, clearSaved: Boolean = true) {
         pause()
         if (!File(corePath()).exists()) { toast(L.t("Core fehlt: ${corePath()}", "Core missing: ${corePath()}")); return }
         if (Native.init(corePath(), file.absolutePath, filesDir.absolutePath)) {
             romLoaded = true; movie.romName = name; frame = 0
+            if (clearSaved) clearSavedFrame()
             snapshots.clear(); snapshotAt(0)
             Native.runFrame(0) // first picture; counts as frame 0 input? no: undo below
             // re-init state to true frame 0 for clean TAS start
@@ -393,6 +426,24 @@ class MainActivity : Activity() {
         } else movie.get(frame)
         Native.runFrame(input)
         frame++
+        persistFrame()
+    }
+    // Persist the current frame so the next session resumes here.
+    // Throttled to every 120 frames during play; forced on pause.
+    private fun persistFrame(force: Boolean = false) {
+        if (!romLoaded) return
+        if (!force && (frame % 120 != 0 || frame == lastPersistedFrame)) return
+        lastPersistedFrame = frame
+        getSharedPreferences("settings", MODE_PRIVATE).edit()
+            .putInt("frame", frame)
+            .putString("frameRom", movie.romName)
+            .putInt("frameMovieLen", movie.inputs.size)
+            .apply()
+    }
+    private fun clearSavedFrame() {
+        lastPersistedFrame = -1
+        getSharedPreferences("settings", MODE_PRIVATE).edit()
+            .remove("frame").remove("frameRom").remove("frameMovieLen").apply()
     }
     private fun seekTo(target: Int) {
         if (!romLoaded) return
@@ -416,11 +467,12 @@ class MainActivity : Activity() {
             toast(L.t("PLAYBACK: Inputs bleiben erhalten", "PLAYBACK: inputs are kept"))
         }
         playing = !playing; lastTick = 0; accumulator = 0.0
-        if (playing) handler.post(tick) else autosave()
+        if (playing) handler.post(tick) else { autosave(); persistFrame(force = true) }
         updateLabels()
     }
     private fun pause() {
         if (playing) { playing = false; updateLabels(); autosave() }
+        persistFrame(force = true)
         flushAudio()
     }
     override fun onPause() { super.onPause(); pause() }
@@ -500,7 +552,7 @@ class MainActivity : Activity() {
                 }
                 REQ_MOVIE_LOAD -> {
                     val text = contentResolver.openInputStream(uri)!!.bufferedReader().readText()
-                    pause(); movie.loadJson(text); snapshots.keys.removeAll { it > 0 }
+                    pause(); movie.loadJson(text); snapshots.keys.removeAll { it > 0 }; clearSavedFrame()
                     seekTo(0); toast(L.t("Movie geladen: ${movie.inputs.size} Frames", "Movie loaded: ${movie.inputs.size} frames"))
                 }
                 REQ_MOVIE_SAVE -> contentResolver.openOutputStream(uri)!!.use {
@@ -508,7 +560,7 @@ class MainActivity : Activity() {
                 REQ_SMV -> contentResolver.openOutputStream(uri)!!.use { it.write(movie.toSmv()) }
                 REQ_SMV_LOAD -> {
                     val bytes = contentResolver.openInputStream(uri)!!.readBytes()
-                    pause(); movie.loadSmv(bytes); snapshots.keys.removeAll { it > 0 }
+                    pause(); movie.loadSmv(bytes); snapshots.keys.removeAll { it > 0 }; clearSavedFrame()
                     seekTo(0)
                     toast(L.t(".smv geladen: ${movie.inputs.size} Frames",
                         ".smv loaded: ${movie.inputs.size} frames"))
