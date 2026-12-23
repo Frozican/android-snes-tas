@@ -202,3 +202,28 @@ JNIEXPORT jbyteArray JNICALL Java_de_frozican_snestas_Native_readRam(JNIEnv*env,
     jbyteArray a=(*env)->NewByteArray(env,len);
     (*env)->SetByteArrayRegion(env,a,0,len,(jbyte*)(mem+addr)); return a;
 }
+JNIEXPORT jboolean JNICALL Java_de_frozican_snestas_Native_writeRam(JNIEnv*env,jobject thiz,jint addr,jbyteArray data){
+    if(!p_mem_data||!data) return JNI_FALSE;
+    uint8_t*mem=p_mem_data(2); size_t msz=p_mem_size?p_mem_size(2):0; // SYSTEM_RAM
+    jsize len=(*env)->GetArrayLength(env,data);
+    if(!mem||addr<0||(size_t)(addr+len)>msz) return JNI_FALSE;
+    (*env)->GetByteArrayRegion(env,data,0,len,(jbyte*)(mem+addr));
+    return JNI_TRUE;
+}
+// RETRO_MEMORY_SAVE_RAM = 0
+JNIEXPORT jbyteArray JNICALL Java_de_frozican_snestas_Native_getSram(JNIEnv*env,jobject thiz){
+    if(!p_mem_data) return NULL;
+    uint8_t*mem=p_mem_data(0); size_t msz=p_mem_size?p_mem_size(0):0;
+    if(!mem||!msz) return NULL;
+    jbyteArray a=(*env)->NewByteArray(env,(jsize)msz);
+    (*env)->SetByteArrayRegion(env,a,0,(jsize)msz,(jbyte*)mem); return a;
+}
+JNIEXPORT jboolean JNICALL Java_de_frozican_snestas_Native_setSram(JNIEnv*env,jobject thiz,jbyteArray data){
+    if(!p_mem_data||!data) return JNI_FALSE;
+    uint8_t*mem=p_mem_data(0); size_t msz=p_mem_size?p_mem_size(0):0;
+    jsize len=(*env)->GetArrayLength(env,data);
+    if(!mem||!msz) return JNI_FALSE;
+    size_t n=(size_t)len<msz?(size_t)len:msz;
+    (*env)->GetByteArrayRegion(env,data,0,(jsize)n,(jbyte*)mem);
+    return JNI_TRUE;
+}

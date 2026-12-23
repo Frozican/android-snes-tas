@@ -19,7 +19,9 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
+import android.widget.SeekBar
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -75,6 +77,8 @@ class MainActivity : Activity() {
     private lateinit var scrim: View
     private var soundOn = true
     private var ramWatch = true
+    // Working copy for the SMW save editor (2048-byte SRAM image).
+    private var editorSram: ByteArray? = null
     private var audioTrack: AudioTrack? = null
     private var audioRate = 0
 
@@ -278,6 +282,13 @@ class MainActivity : Activity() {
         panel.addView(menuItem(L.t("💾 Savestate speichern", "💾 Save savestate")) { saveSlot() })
         panel.addView(menuItem(L.t("📥 Savestate laden", "📥 Load savestate")) { loadSlot() })
         panel.addView(menuItem(L.t("↺ Reset (Frame 0)", "↺ Reset (frame 0)")) { pause(); seekTo(0); clearSavedFrame() })
+        panel.addView(menuHeader(L.t("SAVE-EDITOR (SMW)", "SAVE EDITOR (SMW)")))
+        panel.addView(menuItem(L.t("🍄 SMW Save-Editor", "🍄 SMW save editor")) { openSaveEditor() })
+        panel.addView(menuItem(L.t("⬆ .srm laden", "⬆ Load .srm")) { pickFile(REQ_SRM_LOAD) })
+        panel.addView(menuItem(L.t("⬇ .srm exportieren", "⬇ Export .srm")) {
+            createFile(REQ_SRM_SAVE, "save.srm", "application/octet-stream") })
+        panel.addView(menuItem(L.t("↩ SRAM-Backup wiederherstellen", "↩ Restore SRAM backup")) {
+            restoreSramBackup() })
         panel.addView(menuHeader(L.t("EINSTELLUNGEN", "SETTINGS")))
         panel.addView(menuItem(L.t("Geschwindigkeit: 1×", "Speed: 1×")) {
             speedIdx = (speedIdx + 1) % speeds.size; updateLabels()
@@ -310,7 +321,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.12.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("SNES TAS v0.13.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .smv Import/Export, Video-Export (MP4).\nCore: snes9x (libretro).\n" +
@@ -588,6 +599,197 @@ class MainActivity : Activity() {
         game.invalidate(); piano.invalidate()
     }
 
+    // ---- SMW save editor ----
+    private fun workingSram(): ByteArray {
+        editorSram?.let { return it }
+        val fromCore = if (romLoaded) Native.getSram() else null
+        val sram = ByteArray(SmwSave.SRAM_SIZE)
+        if (fromCore != null)
+            System.arraycopy(fromCore, 0, sram, 0, minOf(fromCore.size, sram.size))
+        editorSram = sram
+        return sram
+    }
+    private fun backupSram() {
+        if (!romLoaded) return
+        Native.getSram()?.let { runCatching { File(filesDir, "sram-backup.srm").writeBytes(it) } }
+    }
+    private fun applySramToGame() {
+        if (!romLoaded) { toast(L.t("Erst ROM laden", "Load a ROM first")); return }
+        backupSram()
+        pause()
+        if (!Native.setSram(workingSram())) {
+            toast(L.t("SRAM setzen fehlgeschlagen", "Failed to set SRAM")); return
+        }
+        // Restart from power-on so the game reads the edited files.
+        // This invalidates the current movie position/snapshots.
+        Native.reset()
+        frame = 0; snapshots.clear(); snapshotAt(0); clearSavedFrame()
+        discardAudio(); flushAudio(); refresh()
+        toast(L.t("Save angewendet + Reset (Backup gespeichert)",
+            "Save applied + reset (backup stored)"))
+    }
+    private fun restoreSramBackup() {
+        val f = File(filesDir, "sram-backup.srm")
+        if (!f.exists()) { toast(L.t("Kein SRAM-Backup", "No SRAM backup")); return }
+        val bytes = f.readBytes()
+        val sram = ByteArray(SmwSave.SRAM_SIZE)
+        System.arraycopy(bytes, 0, sram, 0, minOf(bytes.size, sram.size))
+        editorSram = sram
+        applySramToGame()
+    }
+    private fun applyLiveValues(lives: Int, coins: Int, powerup: Int, item: Int, yoshi: Int) {
+        if (!romLoaded) { toast(L.t("Erst ROM laden", "Load a ROM first")); return }
+        fun poke(addr: Int, v: Int) = Native.writeRam(addr, byteArrayOf(v.toByte()))
+        // SMW does not store these in SRAM; poke Mario's WRAM values.
+        poke(0x0DB4, (lives - 1).coerceIn(0, 98)) // Mario lives (stored -1)
+        poke(0x0DBE, (lives - 1).coerceIn(0, 98)) // current lives
+        poke(0x0DB6, coins.coerceIn(0, 99)); poke(0x0DBF, coins.coerceIn(0, 99))
+        poke(0x0DB8, powerup); poke(0x0019, powerup)
+        // item box: $0DBC 1=mushroom 2=cape 3=fire; $0DC2 1=mushroom 2=fire 4=cape
+        poke(0x0DBC, item)
+        poke(0x0DC2, when (item) { 2 -> 4; 3 -> 2; else -> item })
+        // Yoshi: 0=none, else colour value (green 0x0A, yellow 4, blue 6, red 8)
+        poke(0x0DBA, yoshi); poke(0x13C7, yoshi)
+        poke(0x0DC1, if (yoshi != 0) 1 else 0)
+        refresh()
+        toast(L.t("Live-Werte angewendet", "Live values applied"))
+    }
+    private fun openSaveEditor() {
+        pause()
+        val sram = workingSram()
+        var fileIdx = 2 // Mario C by default (Frozi's example: file 3)
+        var slot = SmwSave.getSlot(sram, fileIdx)
+        var lives = 5; var coins = 0; var powerup = 0; var item = 0; var yoshi = 0
+        val powerNames = listOf(
+            L.t("Klein", "Small"), L.t("Groß", "Big"), "Cape", L.t("Feuer", "Fire"))
+        val itemNames = listOf(
+            L.t("Leer", "Empty"), L.t("Pilz", "Mushroom"), "Cape", L.t("Feuerblume", "Fire flower"))
+        val yoshiNames = listOf(
+            L.t("Kein Yoshi", "No Yoshi"), L.t("Grün", "Green"),
+            L.t("Gelb", "Yellow"), L.t("Blau", "Blue"), L.t("Rot", "Red"))
+        val yoshiValues = intArrayOf(0, 0x0A, 4, 6, 8)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(40, 16, 40, 16)
+        }
+        fun label(text: String) = TextView(this).apply { this.text = text; textSize = 15f }
+        fun cycleBtn(text: () -> String, onClick: () -> Unit): Button {
+            val b = Button(this); b.text = text()
+            b.setOnClickListener { onClick(); b.text = text() }
+            return b
+        }
+        val status = label("")
+        val exitsLabel = label("")
+        val exitsBar = SeekBar(this).apply { max = 96 }
+        val switchBoxes = Array(4) { CheckBox(this) }
+        val switchNames = listOf(
+            L.t("🟩 Grüner Switch", "🟩 Green switch"), L.t("🟨 Gelber Switch", "🟨 Yellow switch"),
+            L.t("🟦 Blauer Switch", "🟦 Blue switch"), L.t("🟥 Roter Switch", "🟥 Red switch"))
+        val starBox = CheckBox(this).apply { text = L.t("★ Star World komplett", "★ Star World complete") }
+        val specialBox = CheckBox(this).apply { text = L.t("Special Zone komplett", "Special Zone complete") }
+        fun refreshEditor() {
+            val empty = SmwSave.isEmpty(slot)
+            status.text = if (empty) L.t("File ${fileIdx + 1}: leer", "File ${fileIdx + 1}: empty")
+            else L.t(
+                "File ${fileIdx + 1}: ${SmwSave.recordedExits(slot)} Exits, Checksumme " +
+                    if (SmwSave.checksumValid(slot)) "OK" else "kaputt (wird repariert)",
+                "File ${fileIdx + 1}: ${SmwSave.recordedExits(slot)} exits, checksum " +
+                    if (SmwSave.checksumValid(slot)) "OK" else "broken (will be repaired)")
+            exitsBar.progress = SmwSave.exitCount(slot)
+            exitsLabel.text = L.t("Exits: ${exitsBar.progress} / 96", "Exits: ${exitsBar.progress} / 96")
+            for (i in 0..3) switchBoxes[i].isChecked = SmwSave.switchOn(slot, i)
+            starBox.isChecked = SmwSave.allEventsOn(slot, SmwSave.STAR_EVENTS)
+            specialBox.isChecked = SmwSave.allEventsOn(slot, SmwSave.SPECIAL_EVENTS)
+        }
+        fun commit() { SmwSave.putSlot(sram, fileIdx, slot); refreshEditor() }
+
+        root.addView(cycleBtn({ L.t("File: ${fileIdx + 1} (Mario ${'A' + fileIdx})",
+            "File: ${fileIdx + 1} (Mario ${'A' + fileIdx})") }) {
+            fileIdx = (fileIdx + 1) % 3; slot = SmwSave.getSlot(sram, fileIdx); refreshEditor()
+        })
+        root.addView(status)
+        root.addView(exitsLabel); root.addView(exitsBar)
+        exitsBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                exitsLabel.text = L.t("Exits: $p / 96", "Exits: $p / 96")
+                if (fromUser) { SmwSave.setExits(slot, p); commit() }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+        root.addView(row(
+            btn(L.t("★ Alle Exits (96)", "★ All exits (96)")) {
+                slot = SmwSave.allExitsSlot(); commit() },
+            btn(L.t("Neues File", "New file")) { slot = SmwSave.newSlot(); commit() },
+            btn(L.t("File löschen", "Erase file")) {
+                SmwSave.clearSlot(sram, fileIdx); slot = SmwSave.getSlot(sram, fileIdx)
+                refreshEditor() },
+        ))
+        for (i in 0..3) {
+            switchBoxes[i].text = switchNames[i]
+            switchBoxes[i].setOnCheckedChangeListener { _, on ->
+                if (on != SmwSave.switchOn(slot, i)) { SmwSave.setSwitch(slot, i, on); commit() }
+            }
+            root.addView(switchBoxes[i])
+        }
+        starBox.setOnCheckedChangeListener { _, on ->
+            if (on != SmwSave.allEventsOn(slot, SmwSave.STAR_EVENTS)) {
+                SmwSave.setEvents(slot, SmwSave.STAR_EVENTS, on); commit() } }
+        specialBox.setOnCheckedChangeListener { _, on ->
+            if (on != SmwSave.allEventsOn(slot, SmwSave.SPECIAL_EVENTS)) {
+                SmwSave.setEvents(slot, SmwSave.SPECIAL_EVENTS, on); commit() } }
+        root.addView(starBox); root.addView(specialBox)
+        root.addView(label(L.t(
+            "Leben/Münzen/Power-up/Yoshi stehen nicht im SMW-Save — " +
+                "die werden live ins laufende Spiel gesetzt:",
+            "Lives/coins/power-up/Yoshi are not in the SMW save — " +
+                "these are applied live to the running game:")))
+        val livesLabel = label(""); val coinsLabel = label("")
+        fun liveLabels() {
+            livesLabel.text = L.t("Leben: $lives", "Lives: $lives")
+            coinsLabel.text = L.t("Münzen: $coins", "Coins: $coins")
+        }
+        root.addView(livesLabel)
+        root.addView(SeekBar(this).apply {
+            max = 98; progress = lives - 1
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) {
+                    lives = p + 1; liveLabels() }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        })
+        root.addView(coinsLabel)
+        root.addView(SeekBar(this).apply {
+            max = 99; progress = coins
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, u: Boolean) {
+                    coins = p; liveLabels() }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        })
+        liveLabels()
+        root.addView(cycleBtn({ L.t("Power-up: ${powerNames[powerup]}", "Power-up: ${powerNames[powerup]}") }) {
+            powerup = (powerup + 1) % 4 })
+        root.addView(cycleBtn({ L.t("Item-Box: ${itemNames[item]}", "Item box: ${itemNames[item]}") }) {
+            item = (item + 1) % 4 })
+        var yoshiIdx = 0
+        root.addView(cycleBtn({ "Yoshi: ${yoshiNames[yoshiIdx]}" }) {
+            yoshiIdx = (yoshiIdx + 1) % yoshiNames.size; yoshi = yoshiValues[yoshiIdx] })
+        root.addView(btn(L.t("Live-Werte anwenden", "Apply live values")) {
+            applyLiveValues(lives, coins, powerup, item, yoshi) })
+        refreshEditor()
+        AlertDialog.Builder(this)
+            .setTitle(L.t("🍄 SMW Save-Editor", "🍄 SMW save editor"))
+            .setView(ScrollView(this).apply { addView(root) })
+            .setPositiveButton(L.t("Anwenden + Reset", "Apply + reset")) { _, _ ->
+                commit(); applySramToGame() }
+            .setNeutralButton(L.t("Nur speichern (.srm)", "Keep for .srm export")) { _, _ -> commit() }
+            .setNegativeButton(L.t("Abbrechen", "Cancel"), null)
+            .show()
+    }
+
     // ---- savestate slots ----
     private fun saveSlot() {
         if (!romLoaded) return
@@ -652,6 +854,18 @@ class MainActivity : Activity() {
                     toast(L.t(".smv geladen: ${movie.inputs.size} Frames",
                         ".smv loaded: ${movie.inputs.size} frames"))
                 }
+                REQ_SRM_LOAD -> {
+                    val bytes = contentResolver.openInputStream(uri)!!.readBytes()
+                    require(bytes.size >= 0x360) { ".srm too small (${bytes.size} bytes)" }
+                    val sram = ByteArray(SmwSave.SRAM_SIZE)
+                    System.arraycopy(bytes, 0, sram, 0, minOf(bytes.size, sram.size))
+                    editorSram = sram
+                    toast(L.t(".srm geladen — Save-Editor öffnen zum Anwenden",
+                        ".srm loaded — open the save editor to apply"))
+                    openSaveEditor()
+                }
+                REQ_SRM_SAVE -> contentResolver.openOutputStream(uri, "wt")!!.use {
+                    it.write(workingSram()) }
                 REQ_VIDEO -> { exportVideo(uri); return }
             }
         }.onFailure { toast(L.t("Fehler: ${it.message}", "Error: ${it.message}")) }
@@ -730,5 +944,6 @@ class MainActivity : Activity() {
         const val REQ_ROM = 1; const val REQ_MOVIE_LOAD = 2
         const val REQ_MOVIE_SAVE = 3; const val REQ_SMV = 4
         const val REQ_SMV_LOAD = 5; const val REQ_VIDEO = 6
+        const val REQ_SRM_LOAD = 7; const val REQ_SRM_SAVE = 8
     }
 }

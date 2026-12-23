@@ -10,6 +10,10 @@ object Native {
     external fun serialize(): ByteArray?
     external fun unserialize(data: ByteArray): Boolean
     external fun readRam(addr: Int, len: Int): ByteArray?
+    external fun writeRam(addr: Int, data: ByteArray): Boolean
+    /** Battery-backed SRAM of the running game (SMW: 2048 bytes). */
+    external fun getSram(): ByteArray?
+    external fun setSram(data: ByteArray): Boolean
     external fun audioRate(): Int
     /** Core timing fps (SNES NTSC ~60.0988), 0 if unknown. */
     external fun fps(): Double

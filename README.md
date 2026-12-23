@@ -3,7 +3,7 @@
 A Chimera-like TAS tool for your phone: load an SNES ROM, play frame by
 frame, edit inputs in a piano roll, and save your movie.
 
-## Features (v0.8)
+## Features (v0.13)
 - Load a ROM via file picker (your own `.sfc`/`.smc`, copied internally)
 - Play/pause, frame advance, rewind (−60 frames), reset/seek
 - Speed 0.25× / 0.5× / 1× / 2× / 4× / 10×
@@ -24,6 +24,13 @@ frame, edit inputs in a piano roll, and save your movie.
 - **Video export**: render the movie to MP4 (H.264 + AAC, 512×448,
   60 fps, nearest-neighbor upscale, with sound), in the background
   with progress bar and cancel button
+- **SMW save editor** (☰ menu): edit Mario A/B/C files — exits 0–96
+  (incl. all-exits ★96 preset), switch palaces, Star World / Special
+  Zone completion, new/erase file, checksum auto-repair, primary +
+  backup slot copies, `.srm` import/export, SRAM backup/restore.
+  Applying writes the SRAM to the core and resets. Lives/coins/
+  power-up/item box/Yoshi are not stored in SMW SRAM, so those are
+  applied live to the running game instead.
 - ☰ hamburger menu (drawer): ROM/movie/savestates/settings
 - Sound (AudioTrack, toggle in menu), app icon
 - **Language switch German/English** in the menu settings (persistent,
